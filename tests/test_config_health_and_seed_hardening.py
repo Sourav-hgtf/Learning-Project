@@ -103,7 +103,13 @@ def test_alive_but_database_unavailable_returns_503_on_ready(monkeypatch):
 
     class HealthyRegistry:
         def get_active_model_info(self):
-            return {"version": "v1.0.0", "model_name": "GBM"}
+            return {
+                "version": "v1.0.0",
+                "model_name": "GBM",
+                "schema_version": "2.0.0",
+                "feature_contract_version": "2.0.0",
+                "feature_names": None,
+            }
 
         def verify_integrity(self, version):
             return True
@@ -150,7 +156,13 @@ def test_fully_ready_backend_returns_200_on_live_and_ready(monkeypatch):
 
     class HealthyRegistry:
         def get_active_model_info(self):
-            return {"version": "v1.0.0", "model_name": "GBM"}
+            return {
+                "version": "v1.0.0",
+                "model_name": "GBM",
+                "schema_version": "2.0.0",
+                "feature_contract_version": "2.0.0",
+                "feature_names": None,
+            }
 
         def verify_integrity(self, version):
             return True
@@ -168,6 +180,7 @@ def test_fully_ready_backend_returns_200_on_live_and_ready(monkeypatch):
         "database": True,
         "model_registry": True,
         "artifact_integrity": True,
+        "schema_compatibility": True,
     }
 
 

@@ -82,6 +82,7 @@ def train_churn_classification_pipeline(
     data_source: str = "synthetic",
     dataset_id: str | None = None,
     dataset_version: str | None = None,
+    register_best: bool | None = None,
 ) -> dict[str, Any]:
     """Execute complete supervised training workflow with centralized preprocessing & traceability."""
     if processed_data_path is None:
@@ -176,7 +177,8 @@ def train_churn_classification_pipeline(
     git_sha = _get_git_commit_sha()
     dep_versions = _get_dependency_versions()
 
-    if promote_best and best_pipeline is not None and best_model_name is not None:
+    should_register = promote_best if register_best is None else register_best
+    if should_register and best_pipeline is not None and best_model_name is not None:
         fitted_preprocessor = best_pipeline.named_steps["preprocessor"]
         preprocessor_bundle = FittedPreprocessorBundle(
             preprocessor=fitted_preprocessor,
@@ -196,7 +198,7 @@ def train_churn_classification_pipeline(
                 "test_size": TEST_SIZE,
                 "data_source": data_source,
             },
-            promote=True,
+            promote=promote_best,
             schema_version=SCHEMA_VERSION,
             feature_contract_version=FEATURE_CONTRACT_VERSION,
             preprocessor=preprocessor_bundle,
@@ -224,7 +226,8 @@ def train_churn_classification_pipeline(
     return {
         "status": "SUCCESS",
         "best_model_name": best_model_name,
-        "promoted_version": version_str,
+        "registered_version": version_str if should_register else None,
+        "promoted_version": version_str if promote_best else None,
         "data_source": data_source,
         "dataset_id": resolved_dataset_id,
         "dataset_version": resolved_dataset_version,

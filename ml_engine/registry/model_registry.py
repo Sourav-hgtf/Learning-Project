@@ -10,7 +10,7 @@ import json
 from pathlib import Path
 from typing import Any
 import joblib
-from ml_engine.config import MODEL_REGISTRY_DIR
+from ml_engine.config import BASE_DIR, MODEL_REGISTRY_DIR
 from ml_engine.schema import (
     FEATURE_CONTRACT_VERSION,
     PREPROCESSING_VERSION,
@@ -107,6 +107,13 @@ class ModelRegistry:
         with open(self.metadata_file, "w", encoding="utf-8") as f:
             json.dump(meta, f, indent=2)
 
+    def _serialize_artifact_path(self, path: Path) -> str:
+        """Persist application-relative paths when inside BASE_DIR to remain portable across hosts/containers."""
+        try:
+            return path.resolve().relative_to(BASE_DIR.resolve()).as_posix()
+        except ValueError:
+            return str(path)
+
     def _resolve_artifact_path(self, m_info: dict[str, Any]) -> Path:
         raw_path = m_info.get("artifact_path")
         if not isinstance(raw_path, str) or not raw_path.strip():
@@ -114,6 +121,10 @@ class ModelRegistry:
         candidate = Path(raw_path)
         if candidate.exists():
             return candidate
+        if not candidate.is_absolute():
+            repo_relative = BASE_DIR / candidate
+            if repo_relative.exists():
+                return repo_relative
         # Support repositories moved to a different root directory
         relocated = self.registry_dir / candidate.name
         if relocated.exists():
@@ -155,7 +166,7 @@ class ModelRegistry:
             prep_filename = f"{model_name}_{version}_preprocessor.joblib"
             prep_path = self.registry_dir / prep_filename
             joblib.dump(preprocessor, prep_path)
-            preprocessor_path_str = str(prep_path)
+            preprocessor_path_str = self._serialize_artifact_path(prep_path)
             preprocessor_sha256 = compute_file_sha256(prep_path)
 
         meta = self._load_metadata()
@@ -167,7 +178,7 @@ class ModelRegistry:
         meta["models"][version] = {
             "model_name": model_name,
             "version": version,
-            "artifact_path": str(artifact_path),
+            "artifact_path": self._serialize_artifact_path(artifact_path),
             "sha256": sha256_hash,
             "preprocessor_path": preprocessor_path_str,
             "preprocessor_sha256": preprocessor_sha256,
@@ -237,6 +248,9 @@ class ModelRegistry:
             return None, m_info
 
         candidate = Path(raw_prep_path)
+        if not candidate.exists() and not candidate.is_absolute():
+            repo_relative = BASE_DIR / candidate
+            candidate = repo_relative if repo_relative.exists() else candidate
         if not candidate.exists():
             relocated = self.registry_dir / candidate.name
             candidate = relocated if relocated.exists() else candidate
@@ -317,6 +331,9 @@ class ModelRegistry:
             if not isinstance(expected_prep_hash, str) or not expected_prep_hash.strip():
                 return False
             prep_path = Path(raw_prep_path)
+            if not prep_path.exists() and not prep_path.is_absolute():
+                repo_relative = BASE_DIR / prep_path
+                prep_path = repo_relative if repo_relative.exists() else prep_path
             if not prep_path.exists():
                 relocated = self.registry_dir / prep_path.name
                 prep_path = relocated if relocated.exists() else prep_path

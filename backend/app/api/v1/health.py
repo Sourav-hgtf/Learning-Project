@@ -4,6 +4,7 @@ from fastapi import APIRouter, Response, status
 from backend.app.core.config import settings
 from backend.app.db.session import check_db_connected
 from ml_engine.registry.model_registry import ModelRegistry
+from ml_engine.schema import check_schema_compatibility
 
 router = APIRouter()
 
@@ -60,17 +61,26 @@ def readiness_check(response: Response):
         "database": db_ok,
         "model_registry": False,
         "artifact_integrity": False,
+        "schema_compatibility": False,
     }
 
-    # Check Model Registry & Artifact Integrity
+    # Check Model Registry, Artifact Integrity, and Schema Compatibility
     registry = ModelRegistry()
     try:
         active_info = registry.get_active_model_info()
         checks["model_registry"] = True
         checks["artifact_integrity"] = registry.verify_integrity(active_info["version"])
+        compat_ok, _ = check_schema_compatibility(
+            schema_version=active_info.get("schema_version"),
+            feature_contract_version=active_info.get("feature_contract_version"),
+            expected_features=active_info.get("feature_names"),
+            allow_legacy_unversioned=False,
+        )
+        checks["schema_compatibility"] = compat_ok
     except Exception:
         checks["model_registry"] = False
         checks["artifact_integrity"] = False
+        checks["schema_compatibility"] = False
 
     all_ready = all(checks.values())
     if not all_ready:
