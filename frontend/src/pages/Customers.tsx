@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { fetchApi } from '../api/client';
+import { StatusBadge } from '../components/common/StatusBadge';
 import { CustomerPaginatedResponse } from '../types/api';
 import { Search, Download, Filter, ChevronLeft, ChevronRight } from 'lucide-react';
 import { Link } from 'react-router-dom';
@@ -135,17 +136,7 @@ export const Customers: React.FC<CustomersPageProps> = ({ currentRole }) => {
                     <td className="p-4">{item.tenure_months} mos</td>
                     <td className="p-4">₹{item.monthly_charges}</td>
                     <td className="p-4">
-                      <span
-                        className={`px-2.5 py-1 rounded-full text-xs font-bold ${
-                          item.risk_tier === 'High'
-                            ? 'bg-red-500/20 text-red-400 border border-red-500/30'
-                            : item.risk_tier === 'Medium'
-                            ? 'bg-amber-500/20 text-amber-400 border border-amber-500/30'
-                            : 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30'
-                        }`}
-                      >
-                        {item.risk_tier}
-                      </span>
+                      <StatusBadge status={item.risk_tier || 'Unavailable'} size="sm" />
                     </td>
                     <td className="p-4 font-semibold text-gray-200">{(item.churn_probability * 100).toFixed(1)}%</td>
                     <td className="p-4 font-bold text-white">{item.priority_score}</td>

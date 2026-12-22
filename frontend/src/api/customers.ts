@@ -1,5 +1,5 @@
 import { fetchApi } from './client';
-import { CustomerPaginatedResponse, CustomerDetailResponse } from '../types';
+import type { CustomerPaginatedResponse, CustomerDetailResponse } from '../types';
 
 export const getCustomers = async (params: {
   page?: number;

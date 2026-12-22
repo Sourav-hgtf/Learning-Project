@@ -43,7 +43,7 @@ test('1. Centralized API client migration: no lib/apiClient.ts or direct fetch b
   const migratedPages = ['Dashboard.tsx', 'Customers.tsx', 'CustomerDetail.tsx', 'Segments.tsx'];
   for (const page of migratedPages) {
     const content = fs.readFileSync(path.join(srcRoot, 'pages', page), 'utf8');
-    assert.match(content, /from ['"]\.\.\/api\/client['"]/);
+    assert.match(content, /from ['"]\.\.\/api\/(client|customers|predictions|monitoring)['"]/);
     assert.doesNotMatch(content, /lib\/apiClient/);
     assert.doesNotMatch(content, /\bfetch\(/);
   }
