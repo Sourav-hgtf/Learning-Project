@@ -11,6 +11,16 @@ from typing import Any
 import numpy as np
 import yaml
 from backend.app.core.config import settings
+from ml_engine.schema import (
+    FEATURE_CONTRACT_VERSION,
+    PERMITTED_CONTRACT_TYPES,
+    PERMITTED_PAYMENT_METHODS,
+    PERMITTED_PLAN_TIERS,
+    PROCESSED_FEATURE_SCHEMA,
+    SCHEMA_VERSION,
+    is_valid_customer_id,
+    validate_dataframe,
+)
 
 
 def load_data_quality_config() -> dict[str, Any]:
@@ -33,9 +43,9 @@ def load_data_quality_config() -> dict[str, Any]:
         "penalty_missing_value": 2.0,
         "max_tenure_months": 120,
         "max_monthly_charges": 1000.0,
-        "allowed_contract_types": ["Month-to-Month", "Month-to-month", "1-Year", "One year", "2-Year", "Two year"],
-        "allowed_plan_tiers": ["Basic", "Standard", "Premium", "Enterprise"],
-        "allowed_payment_methods": ["Electronic Check", "Mailed Check", "Bank Transfer", "Credit Card", "UPI", "Net Banking"],
+        "allowed_contract_types": list(PERMITTED_CONTRACT_TYPES),
+        "allowed_plan_tiers": list(PERMITTED_PLAN_TIERS),
+        "allowed_payment_methods": list(PERMITTED_PAYMENT_METHODS),
     }
 
 
@@ -61,6 +71,15 @@ class DataQualityEngine:
                 "issue_type": "missing_required_field",
                 "severity": "CRITICAL",
                 "message": "Customer ID is required and cannot be null or empty.",
+                "value": None,
+            })
+            penalties += self.config.get("penalty_critical_error", 25.0)
+        elif not is_valid_customer_id(cid):
+            issues.append({
+                "field": "customer_id",
+                "issue_type": "invalid_format",
+                "severity": "CRITICAL",
+                "message": "Customer ID must be alphanumeric with optional '-' or '_' (2-64 chars).",
                 "value": None,
             })
             penalties += self.config.get("penalty_critical_error", 25.0)
@@ -293,10 +312,30 @@ class DataQualityEngine:
             "timestamp": datetime.now(timezone.utc).isoformat(),
         }
 
+    def validate_dataset(
+        self,
+        df,
+        *,
+        dataset_id: str = "batch_dataset",
+        strict_unexpected_columns: bool = False,
+        require_unique_customer_id: bool = True,
+        required_columns_override: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Validate a DataFrame using the centralized ml_engine.schema contract."""
+        return validate_dataframe(
+            df,
+            schema_spec=PROCESSED_FEATURE_SCHEMA,
+            dataset_id=dataset_id,
+            strict_unexpected_columns=strict_unexpected_columns,
+            require_unique_customer_id=require_unique_customer_id,
+            required_columns_override=required_columns_override,
+        )
+
     def audit_database_quality(self) -> dict[str, Any]:
         """Audit data quality of all customer records in the database."""
         from backend.app.db.session import SessionLocal
         from backend.app.db.models.customer import Customer
+        import pandas as pd
 
         session = SessionLocal()
         try:
@@ -310,7 +349,12 @@ class DataQualityEngine:
 
         total_records = len(rows)
         if total_records == 0:
+            now_empty = datetime.now(timezone.utc).isoformat()
             return {
+                "dataset_id": "postgres:customers",
+                "schema_version": SCHEMA_VERSION,
+                "feature_contract_version": FEATURE_CONTRACT_VERSION,
+                "validation_timestamp": now_empty,
                 "overall_quality_score": 0.0,
                 "quality_status": "CRITICAL",
                 "total_records": 0,
@@ -318,8 +362,11 @@ class DataQualityEngine:
                 "invalid_records": 0,
                 "duplicate_count": 0,
                 "missing_values_count": 0,
+                "missing_value_pct": 0.0,
+                "invalid_value_pct": 0.0,
                 "field_issues": [],
-                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "column_results": [],
+                "timestamp": now_empty,
                 "alerts": [{"severity": "CRITICAL", "message": "No customer records found in database."}],
             }
 
@@ -392,7 +439,21 @@ class DataQualityEngine:
                 "timestamp": now_str,
             })
 
+        df_audit = pd.DataFrame(rows)
+        schema_report = validate_dataframe(
+            df_audit,
+            schema_spec=PROCESSED_FEATURE_SCHEMA,
+            dataset_id="postgres:customers",
+            strict_unexpected_columns=False,
+            require_unique_customer_id=False,
+            required_columns_override=["customer_id", "tenure_months", "monthly_charges"],
+        )
+
         return {
+            "dataset_id": "postgres:customers",
+            "schema_version": SCHEMA_VERSION,
+            "feature_contract_version": FEATURE_CONTRACT_VERSION,
+            "validation_timestamp": now_str,
             "overall_quality_score": overall_score,
             "quality_status": overall_status,
             "total_records": total_records,
@@ -400,7 +461,10 @@ class DataQualityEngine:
             "invalid_records": invalid_count,
             "duplicate_count": duplicate_count,
             "missing_values_count": sum(f["affected_count"] for f in field_issue_agg.values() if "missing" in f["issue_type"]),
+            "missing_value_pct": schema_report["missing_value_pct"],
+            "invalid_value_pct": schema_report["invalid_value_pct"],
             "field_issues": list(field_issue_agg.values()),
+            "column_results": schema_report["column_results"],
             "timestamp": now_str,
             "alerts": alerts,
         }

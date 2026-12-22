@@ -1,0 +1,308 @@
+"""Dedicated Production ML Inference Service.
+
+Strictly separated from model training, evaluation, and customer segmentation.
+Responsibilities:
+  - Resolve the authoritative active production model from ModelRegistry
+  - Verify SHA-256 artifact integrity before loading
+  - Validate expected feature names, column ordering, data types, and invalid values
+  - Execute predict_proba() safely and return probabilities with exact model version
+  - Never trigger or fall back to model training
+"""
+
+from dataclasses import dataclass, field
+from typing import Any
+
+import numpy as np
+import pandas as pd
+
+from ml_engine.registry.model_registry import (
+    ModelNotFoundError,
+    ModelRegistry,
+    RegistryCorruptedError,
+)
+from ml_engine.schema import (
+    CATEGORICAL_FEATURE_SET,
+    NUMERIC_FEATURE_SET,
+    PROCESSED_FEATURE_SCHEMA,
+    check_schema_compatibility,
+)
+
+
+class InferenceServiceError(Exception):
+    """Base error for controlled production inference failures."""
+
+
+class ModelUnavailableError(InferenceServiceError):
+    """Raised when no approved production model is available."""
+
+
+class ModelIntegrityError(InferenceServiceError):
+    """Raised when model artifact integrity verification or loading fails."""
+
+
+class FeatureSchemaError(InferenceServiceError):
+    """Raised when input features violate the model's expected schema or types."""
+
+
+class PredictionExecutionError(InferenceServiceError):
+    """Raised when model inference fails during predict_proba execution."""
+
+
+@dataclass(frozen=True)
+class LoadedModelHandle:
+    """Immutable snapshot of a verified production model pinned for a request or batch run."""
+
+    model: Any
+    model_name: str
+    model_version: str
+    lifecycle_stage: str
+    feature_names: tuple[str, ...]
+    metadata: dict[str, Any]
+
+
+@dataclass
+class SingleInferenceResult:
+    churn_probability: float
+    model_name: str
+    model_version: str
+
+
+@dataclass
+class BatchInferenceResult:
+    model_name: str
+    model_version: str
+    probabilities: dict[int, float]
+    processed_count: int
+    succeeded_count: int
+    failed_count: int
+    failed_records: list[dict[str, str]] = field(default_factory=list)
+
+
+class ProductionInferenceService:
+    """Authoritative production inference service (no training or fallback logic)."""
+
+    def __init__(self, registry: ModelRegistry | None = None):
+        self._registry = registry
+
+    def _get_registry(self) -> ModelRegistry:
+        return self._registry if self._registry is not None else ModelRegistry()
+
+    def load_production_model(self, version: str | None = None) -> LoadedModelHandle:
+        """Load and integrity-verify the active production (or pinned) model."""
+        registry = self._get_registry()
+        try:
+            if version is None:
+                model_info = registry.get_active_model_info()
+                resolved_version = model_info["version"]
+            else:
+                _, model_info = registry.get_model(version=version)
+                resolved_version = model_info["version"]
+        except ModelNotFoundError as exc:
+            raise ModelUnavailableError(f"No active production model is available: {exc}") from exc
+        except RegistryCorruptedError as exc:
+            raise ModelIntegrityError(f"Model registry metadata is corrupted: {exc}") from exc
+        except FileNotFoundError as exc:
+            raise ModelIntegrityError("Production model artifact is missing.") from exc
+
+        lifecycle_stage = registry.resolve_lifecycle_stage(model_info)
+        if version is None and lifecycle_stage != "PRODUCTION":
+            raise ModelUnavailableError(
+                f"Active model '{resolved_version}' is in stage '{lifecycle_stage}', not PRODUCTION."
+            )
+
+        if not registry.verify_integrity(resolved_version):
+            raise ModelIntegrityError(
+                f"Artifact integrity verification failed for model version '{resolved_version}'."
+            )
+
+        feature_names = model_info.get("feature_names")
+        if not isinstance(feature_names, list) or not feature_names or not all(
+            isinstance(f, str) and f.strip() for f in feature_names
+        ):
+            raise FeatureSchemaError(
+                f"Model '{resolved_version}' has an invalid or missing feature schema."
+            )
+
+        is_compat, compat_msg = check_schema_compatibility(
+            schema_version=model_info.get("schema_version"),
+            feature_contract_version=model_info.get("feature_contract_version"),
+            expected_features=feature_names,
+        )
+        if not is_compat:
+            raise FeatureSchemaError(
+                f"Model '{resolved_version}' schema/feature contract is incompatible: {compat_msg}"
+            )
+
+        try:
+            model, _ = registry.get_model(version=resolved_version)
+        except (FileNotFoundError, RegistryCorruptedError) as exc:
+            raise ModelIntegrityError(f"Unable to load verified model artifact '{resolved_version}'.") from exc
+        except Exception as exc:
+            raise PredictionExecutionError(
+                f"Failed to deserialize production model '{resolved_version}'."
+            ) from exc
+
+        if not hasattr(model, "predict_proba"):
+            raise PredictionExecutionError(
+                f"Loaded model '{resolved_version}' does not support probability inference."
+            )
+
+        return LoadedModelHandle(
+            model=model,
+            model_name=str(model_info["model_name"]),
+            model_version=str(resolved_version),
+            lifecycle_stage=lifecycle_stage,
+            feature_names=tuple(feature_names),
+            metadata=model_info,
+        )
+
+    def validate_features(
+        self,
+        data: pd.DataFrame | dict[str, Any],
+        expected_features: tuple[str, ...] | list[str],
+        strict_unexpected_columns: bool = False,
+    ) -> pd.DataFrame:
+        """Validate presence, order, types, bounds, and non-null/finite values of model input features."""
+        if isinstance(data, dict):
+            df = pd.DataFrame([data])
+        elif isinstance(data, pd.DataFrame):
+            df = data.copy()
+        else:
+            raise FeatureSchemaError("Input features must be a DataFrame or mapping.")
+
+        if df.empty:
+            raise FeatureSchemaError("Input feature dataset is empty.")
+
+        expected = list(expected_features)
+        if strict_unexpected_columns:
+            unexpected_cols = [col for col in df.columns if col not in expected]
+            if unexpected_cols:
+                raise FeatureSchemaError(f"Unexpected input feature columns: {unexpected_cols}")
+
+        missing_cols = [col for col in expected if col not in df.columns]
+        if missing_cols:
+            raise FeatureSchemaError(
+                f"Missing required model features: {missing_cols}"
+            )
+
+        # Enforce exact column order expected by the trained model
+        ordered = df[expected].copy()
+
+        for col in expected:
+            series = ordered[col]
+            if series.isna().any():
+                raise FeatureSchemaError(f"Feature '{col}' contains missing or null values.")
+
+            spec = PROCESSED_FEATURE_SCHEMA.get(col)
+            if col in NUMERIC_FEATURE_SET or (spec and spec.dtype in ("float", "int")):
+                numeric_series = pd.to_numeric(series, errors="coerce")
+                if numeric_series.isna().any():
+                    raise FeatureSchemaError(f"Numeric feature '{col}' contains non-numeric values.")
+                arr = numeric_series.to_numpy(dtype=float)
+                if not np.isfinite(arr).all():
+                    raise FeatureSchemaError(f"Numeric feature '{col}' contains non-finite values.")
+                if spec and spec.hard_min is not None and (arr < spec.hard_min).any():
+                    raise FeatureSchemaError(f"Numeric feature '{col}' is below minimum allowed value ({spec.hard_min}).")
+                if spec and spec.hard_max is not None and (arr > spec.hard_max).any():
+                    raise FeatureSchemaError(f"Numeric feature '{col}' exceeds maximum allowed value ({spec.hard_max}).")
+                ordered[col] = numeric_series.astype(float)
+            elif col in CATEGORICAL_FEATURE_SET or (spec and spec.dtype == "string"):
+                str_series = series.astype(str).str.strip()
+                if (str_series == "").any():
+                    raise FeatureSchemaError(f"Categorical feature '{col}' contains empty values.")
+                ordered[col] = str_series
+
+        return ordered
+
+    def predict_single(
+        self,
+        features: dict[str, Any] | pd.DataFrame,
+        model_handle: LoadedModelHandle | None = None,
+    ) -> SingleInferenceResult:
+        """Validate features and execute single-record probability inference."""
+        handle = model_handle or self.load_production_model()
+        X = self.validate_features(features, handle.feature_names)
+        if len(X) != 1:
+            raise FeatureSchemaError("predict_single expects exactly one input record.")
+
+        try:
+            probs = handle.model.predict_proba(X)[:, 1]
+            prob = float(probs[0])
+        except Exception as exc:
+            raise PredictionExecutionError(
+                f"Model '{handle.model_version}' failed during probability inference."
+            ) from exc
+
+        if not np.isfinite(prob) or prob < 0.0 or prob > 1.0:
+            raise PredictionExecutionError(
+                f"Model '{handle.model_version}' returned an invalid probability value."
+            )
+
+        return SingleInferenceResult(
+            churn_probability=prob,
+            model_name=handle.model_name,
+            model_version=handle.model_version,
+        )
+
+    def predict_batch(
+        self,
+        df: pd.DataFrame,
+        model_handle: LoadedModelHandle | None = None,
+        id_column: str = "customer_id",
+    ) -> BatchInferenceResult:
+        """Run batch inference using one pinned model version, isolating invalid rows."""
+        if not isinstance(df, pd.DataFrame) or df.empty:
+            raise FeatureSchemaError("Batch scoring input DataFrame is empty.")
+
+        handle = model_handle or self.load_production_model()
+
+        # Table-level schema check: missing columns must fail the batch immediately
+        missing_cols = [col for col in handle.feature_names if col not in df.columns]
+        if missing_cols:
+            raise FeatureSchemaError(f"Batch input is missing required model features: {missing_cols}")
+
+        valid_indices: list[int] = []
+        valid_rows: list[pd.DataFrame] = []
+        failed_records: list[dict[str, str]] = []
+
+        for idx, row in df.iterrows():
+            record_id = str(row.get(id_column, idx))
+            row_df = pd.DataFrame([row])
+            try:
+                validated = self.validate_features(row_df, handle.feature_names)
+                valid_indices.append(idx)
+                valid_rows.append(validated)
+            except FeatureSchemaError as exc:
+                failed_records.append({"record_id": record_id, "reason": str(exc)})
+
+        probabilities: dict[int, float] = {}
+        if valid_rows:
+            X_valid = pd.concat(valid_rows, ignore_index=True)
+            try:
+                raw_probs = handle.model.predict_proba(X_valid)[:, 1]
+            except Exception as exc:
+                raise PredictionExecutionError(
+                    f"Model '{handle.model_version}' failed during batch inference."
+                ) from exc
+
+            for pos, orig_idx in enumerate(valid_indices):
+                prob = float(raw_probs[pos])
+                if not np.isfinite(prob) or prob < 0.0 or prob > 1.0:
+                    failed_records.append(
+                        {
+                            "record_id": str(df.loc[orig_idx].get(id_column, orig_idx)),
+                            "reason": "Model returned invalid probability.",
+                        }
+                    )
+                else:
+                    probabilities[orig_idx] = prob
+
+        return BatchInferenceResult(
+            model_name=handle.model_name,
+            model_version=handle.model_version,
+            probabilities=probabilities,
+            processed_count=len(df),
+            succeeded_count=len(probabilities),
+            failed_count=len(failed_records),
+            failed_records=failed_records,
+        )

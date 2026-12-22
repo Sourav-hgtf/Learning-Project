@@ -11,10 +11,14 @@ class ScoringJobTriggerRequest(BaseModel):
 class ScoringJobResponse(BaseModel):
     job_id: str
     job_type: str
-    status: str  # QUEUED, RUNNING, SUCCEEDED, FAILED
+    status: str  # QUEUED, RUNNING, SUCCEEDED, PARTIAL_SUCCESS, FAILED
     started_at: str
     completed_at: str | None = None
     records_processed: int = 0
+    records_succeeded: int = 0
+    records_failed: int = 0
+    scoring_run_id: str | None = None
+    model_version: str | None = None
     message: str = ""
 
 
@@ -81,6 +85,59 @@ class PredictionHistoryItem(BaseModel):
 
 class PredictionHistoryPaginatedResponse(BaseModel):
     items: list[PredictionHistoryItem]
+    total: int
+    page: int
+    page_size: int
+    total_pages: int
+
+
+class ScoringRunSummary(BaseModel):
+    run_id: str
+    status: str
+    model_name: str
+    model_version: str
+    schema_version: str | None = None
+    feature_contract_version: str | None = None
+    total_records: int
+    successful_records: int
+    failed_records: int
+    error_summary: str | None = None
+    triggered_by_user_id: str | None = None
+    started_at: str | None = None
+    completed_at: str | None = None
+
+
+class ScoringRunListResponse(BaseModel):
+    items: list[ScoringRunSummary]
+    total: int
+    page: int
+    page_size: int
+    total_pages: int
+
+
+class CustomerPredictionSnapshotItem(BaseModel):
+    snapshot_id: str
+    scoring_run_id: str
+    customer_id: str
+    model_name: str
+    model_version: str
+    churn_probability: float | None = None
+    risk_tier: str | None = None
+    priority_score: float | None = None
+    clv: float | None = None
+    cluster_id: int | None = None
+    threshold: float = 0.50
+    status: str
+    error_reason: str | None = None
+    prediction_timestamp: str
+    metadata: dict | None = None
+    shap_explanation: list | dict | None = None
+    recommendation: dict | None = None
+
+
+class CustomerPredictionHistoryResponse(BaseModel):
+    customer_id: str
+    items: list[CustomerPredictionSnapshotItem]
     total: int
     page: int
     page_size: int

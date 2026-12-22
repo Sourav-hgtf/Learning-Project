@@ -21,7 +21,10 @@ from backend.app.core.rbac import UserContext, require_roles
 from backend.app.db.models.customer import CustomerScore
 from backend.app.db.models.prediction import PredictionHistory
 from backend.app.db.session import SessionLocal, get_db
+from backend.app.db.repositories.scoring_run_repo import ScoringRunRepository
 from backend.app.schemas.scoring import (
+    CustomerPredictionHistoryResponse,
+    CustomerPredictionSnapshotItem,
     DetailedExplanation,
     FeatureAttributionItem,
     PredictRequest,
@@ -30,6 +33,8 @@ from backend.app.schemas.scoring import (
     PredictionHistoryPaginatedResponse,
     ScoringJobResponse,
     ScoringJobTriggerRequest,
+    ScoringRunListResponse,
+    ScoringRunSummary,
 )
 from backend.app.services.scoring_service import run_full_scoring_job
 
@@ -441,19 +446,37 @@ def get_customer_prediction_history(
     return items
 
 
-def _execute_scoring_task(job_id: str, force_ingestion: bool):
+def _execute_scoring_task(job_id: str, force_ingestion: bool, triggered_by_user_id: str | None = None):
     """Background task handler for batch scoring."""
+    from ml_engine.pipelines.inference import InferenceServiceError
+
     try:
         JOB_STATE[job_id]["status"] = "RUNNING"
-        res = run_full_scoring_job(force_ingestion=force_ingestion)
-        JOB_STATE[job_id]["status"] = "SUCCEEDED"
-        JOB_STATE[job_id]["completed_at"] = datetime.now(timezone.utc).isoformat()
+        res = run_full_scoring_job(
+            force_ingestion=force_ingestion,
+            triggered_by_user_id=triggered_by_user_id,
+            run_id=job_id,
+        )
+        JOB_STATE[job_id]["status"] = res.get("status", "SUCCEEDED")
+        JOB_STATE[job_id]["completed_at"] = res.get("completed_at") or datetime.now(timezone.utc).isoformat()
         JOB_STATE[job_id]["records_processed"] = res["records_processed"]
-        JOB_STATE[job_id]["message"] = f"Processed {res['records_processed']} records using model {res['model_version']}"
-    except Exception as e:
+        JOB_STATE[job_id]["records_succeeded"] = res.get("records_succeeded", res["records_processed"])
+        JOB_STATE[job_id]["records_failed"] = res.get("records_failed", 0)
+        JOB_STATE[job_id]["scoring_run_id"] = res.get("scoring_run_id")
+        JOB_STATE[job_id]["model_version"] = res.get("model_version")
+        JOB_STATE[job_id]["message"] = (
+            f"Run {res.get('scoring_run_id')}: processed {res['records_processed']} records "
+            f"({res.get('records_succeeded', res['records_processed'])} succeeded, "
+            f"{res.get('records_failed', 0)} failed) using model {res['model_version']}."
+        )
+    except InferenceServiceError as exc:
         JOB_STATE[job_id]["status"] = "FAILED"
         JOB_STATE[job_id]["completed_at"] = datetime.now(timezone.utc).isoformat()
-        JOB_STATE[job_id]["message"] = str(e)
+        JOB_STATE[job_id]["message"] = str(exc)
+    except Exception:
+        JOB_STATE[job_id]["status"] = "FAILED"
+        JOB_STATE[job_id]["completed_at"] = datetime.now(timezone.utc).isoformat()
+        JOB_STATE[job_id]["message"] = "Batch scoring job failed due to an internal execution error."
 
 
 @router.post("/scoring-jobs", response_model=ScoringJobResponse, dependencies=[Depends(rate_limit_admin)])
@@ -463,7 +486,7 @@ def trigger_scoring_job(
     current_user: UserContext = Depends(require_roles(["Admin", "Analyst", "ModelManager"])),
 ):
     """TICKET-506: Trigger a batch scoring job (Admin / Analyst / ModelManager / RetentionManager)."""
-    job_id = f"job-{uuid.uuid4().hex[:8]}"
+    job_id = str(uuid.uuid4())
     now_iso = datetime.now(timezone.utc).isoformat()
 
     JOB_STATE[job_id] = {
@@ -473,10 +496,14 @@ def trigger_scoring_job(
         "started_at": now_iso,
         "completed_at": None,
         "records_processed": 0,
+        "records_succeeded": 0,
+        "records_failed": 0,
+        "scoring_run_id": job_id,
+        "model_version": None,
         "message": "Scoring job queued in background.",
     }
 
-    background_tasks.add_task(_execute_scoring_task, job_id, payload.force_ingestion)
+    background_tasks.add_task(_execute_scoring_task, job_id, payload.force_ingestion, current_user.user_id)
 
     log_audit_event(
         actor_email=current_user.email,
@@ -495,16 +522,174 @@ def trigger_scoring_job(
 def get_scoring_job_status(
     job_id: str,
     current_user: UserContext = Depends(require_roles(["Admin", "RetentionManager", "Analyst", "ModelManager", "Operations", "Viewer"])),
+    db: Session = Depends(get_db),
 ):
     """Get current status of a batch scoring job."""
-    if job_id not in JOB_STATE:
+    if job_id in JOB_STATE:
+        return ScoringJobResponse(**JOB_STATE[job_id])
+
+    run = ScoringRunRepository(db).get_run_by_id(job_id)
+    if run:
         return ScoringJobResponse(
-            job_id=job_id,
+            job_id=run.id,
             job_type="BATCH_SCORING",
-            status="SUCCEEDED",
-            started_at=datetime.now(timezone.utc).isoformat(),
-            completed_at=datetime.now(timezone.utc).isoformat(),
-            records_processed=1500,
-            message="Batch scoring completed successfully.",
+            status=run.status,
+            started_at=run.started_at.isoformat() if run.started_at else run.created_at.isoformat(),
+            completed_at=run.completed_at.isoformat() if run.completed_at else None,
+            records_processed=run.total_records,
+            records_succeeded=run.successful_records,
+            records_failed=run.failed_records,
+            scoring_run_id=run.id,
+            model_version=run.model_version,
+            message=run.error_summary or f"Run {run.id} status: {run.status}",
         )
-    return ScoringJobResponse(**JOB_STATE[job_id])
+
+    raise HTTPException(
+        status_code=status.HTTP_404_NOT_FOUND,
+        detail=f"Scoring job '{job_id}' was not found.",
+    )
+
+
+def _serialize_scoring_run(run) -> ScoringRunSummary:
+    return ScoringRunSummary(
+        run_id=run.id,
+        status=run.status,
+        model_name=run.model_name,
+        model_version=run.model_version,
+        schema_version=getattr(run, "schema_version", None),
+        feature_contract_version=getattr(run, "feature_contract_version", None),
+        total_records=run.total_records,
+        successful_records=run.successful_records,
+        failed_records=run.failed_records,
+        error_summary=run.error_summary,
+        triggered_by_user_id=run.triggered_by_user_id,
+        started_at=run.started_at.isoformat() if run.started_at else None,
+        completed_at=run.completed_at.isoformat() if run.completed_at else None,
+    )
+
+
+def _safe_json_loads(raw: str | None):
+    if not raw:
+        return None
+    try:
+        return json.loads(raw)
+    except Exception:
+        return None
+
+
+def _serialize_snapshot(snap) -> CustomerPredictionSnapshotItem:
+    return CustomerPredictionSnapshotItem(
+        snapshot_id=snap.id,
+        scoring_run_id=snap.scoring_run_id,
+        customer_id=snap.customer_id,
+        model_name=snap.model_name,
+        model_version=snap.model_version,
+        churn_probability=snap.churn_probability,
+        risk_tier=snap.risk_tier,
+        priority_score=snap.priority_score,
+        clv=snap.clv,
+        cluster_id=snap.cluster_id,
+        threshold=snap.threshold,
+        status=snap.status,
+        error_reason=snap.error_reason,
+        prediction_timestamp=snap.prediction_timestamp.isoformat(),
+        metadata=_safe_json_loads(snap.metadata_json),
+        shap_explanation=_safe_json_loads(snap.shap_json),
+        recommendation=_safe_json_loads(snap.recommendation_json),
+    )
+
+
+@router.get("/scoring-runs", response_model=ScoringRunListResponse, dependencies=[Depends(rate_limit_read)])
+def list_scoring_runs(
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+    status_filter: str | None = Query(None, alias="status"),
+    model_version: str | None = None,
+    current_user: UserContext = Depends(require_roles(["Admin", "RetentionManager", "Analyst", "ModelManager", "Operations", "Viewer", "Executive"])),
+    db: Session = Depends(get_db),
+):
+    """List historical batch scoring runs with pagination and status/model_version filters."""
+    repo = ScoringRunRepository(db)
+    offset = (page - 1) * page_size
+    runs, total = repo.list_runs(limit=page_size, offset=offset, status=status_filter, model_version=model_version)
+    total_pages = max(1, (total + page_size - 1) // page_size)
+    return ScoringRunListResponse(
+        items=[_serialize_scoring_run(r) for r in runs],
+        total=total,
+        page=page,
+        page_size=page_size,
+        total_pages=total_pages,
+    )
+
+
+@router.get("/scoring-runs/{run_id}", response_model=ScoringRunSummary, dependencies=[Depends(rate_limit_read)])
+def get_scoring_run_details(
+    run_id: str,
+    current_user: UserContext = Depends(require_roles(["Admin", "RetentionManager", "Analyst", "ModelManager", "Operations", "Viewer", "Executive"])),
+    db: Session = Depends(get_db),
+):
+    """Get details for a specific batch scoring run."""
+    run = ScoringRunRepository(db).get_run_by_id(run_id)
+    if not run:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Scoring run '{run_id}' was not found.",
+        )
+    return _serialize_scoring_run(run)
+
+
+@router.get(
+    "/customers/{customer_id}/prediction-snapshots",
+    response_model=CustomerPredictionHistoryResponse,
+    dependencies=[Depends(rate_limit_read)],
+)
+def get_customer_prediction_snapshots(
+    customer_id: str,
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+    model_version: str | None = None,
+    start_date: datetime | None = None,
+    end_date: datetime | None = None,
+    current_user: UserContext = Depends(require_roles(["Admin", "RetentionManager", "Analyst", "ModelManager", "Operations", "Viewer", "Executive"])),
+    db: Session = Depends(get_db),
+):
+    """Get paginated versioned prediction snapshots for a customer across completed scoring runs."""
+    repo = ScoringRunRepository(db)
+    offset = (page - 1) * page_size
+    snapshots, total = repo.get_customer_prediction_history(
+        customer_id=customer_id.strip(),
+        limit=page_size,
+        offset=offset,
+        model_version=model_version,
+        start_date=start_date,
+        end_date=end_date,
+    )
+    total_pages = max(1, (total + page_size - 1) // page_size)
+    return CustomerPredictionHistoryResponse(
+        customer_id=customer_id.strip(),
+        items=[_serialize_snapshot(s) for s in snapshots],
+        total=total,
+        page=page,
+        page_size=page_size,
+        total_pages=total_pages,
+    )
+
+
+@router.get(
+    "/customers/{customer_id}/prediction-snapshots/latest",
+    response_model=CustomerPredictionSnapshotItem,
+    dependencies=[Depends(rate_limit_read)],
+)
+def get_customer_latest_prediction_snapshot(
+    customer_id: str,
+    current_user: UserContext = Depends(require_roles(["Admin", "RetentionManager", "Analyst", "ModelManager", "Operations", "Viewer", "Executive"])),
+    db: Session = Depends(get_db),
+):
+    """Get the latest successful prediction snapshot from a completed scoring run for a customer."""
+    snap = ScoringRunRepository(db).get_latest_successful_prediction(customer_id.strip())
+    if not snap:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"No completed prediction snapshot found for customer '{customer_id.strip()}'.",
+        )
+    return _serialize_snapshot(snap)

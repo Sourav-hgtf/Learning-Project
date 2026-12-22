@@ -9,6 +9,7 @@ from backend.app.core.rate_limiter import rate_limit_read
 from backend.app.core.rbac import UserContext, require_roles
 from backend.app.db.session import get_db
 from backend.app.services.data_quality import DataQualityEngine
+from ml_engine.schema import get_schema_contract_metadata
 
 router = APIRouter(dependencies=[Depends(rate_limit_read)])
 
@@ -42,7 +43,23 @@ class FieldIssueSummary(BaseModel):
     sample_message: str
 
 
+class ColumnValidationResult(BaseModel):
+    column: str
+    dtype: str
+    required: bool
+    nullable: bool
+    missing_count: int
+    invalid_count: int
+    warning_count: int
+    status: str
+    message: str
+
+
 class DataQualityReportResponse(BaseModel):
+    dataset_id: str | None = None
+    schema_version: str | None = None
+    feature_contract_version: str | None = None
+    validation_timestamp: str | None = None
     overall_quality_score: float
     quality_status: str
     total_records: int
@@ -50,9 +67,61 @@ class DataQualityReportResponse(BaseModel):
     invalid_records: int
     duplicate_count: int
     missing_values_count: int
+    missing_value_pct: float | None = None
+    invalid_value_pct: float | None = None
     field_issues: list[FieldIssueSummary] = []
+    column_results: list[ColumnValidationResult] = []
     timestamp: str
     alerts: list[dict[str, Any]] = []
+
+
+class BatchValidationRequest(BaseModel):
+    dataset_id: str = Field(default="api_batch", min_length=1, max_length=128)
+    records: list[dict[str, Any]] = Field(..., min_length=1, max_length=5000)
+    strict_unexpected_columns: bool = False
+
+
+class BatchValidationReportResponse(BaseModel):
+    dataset_id: str
+    schema_version: str
+    feature_contract_version: str
+    validation_timestamp: str
+    total_records: int
+    valid_records: int
+    invalid_records: int
+    duplicate_records: int
+    missing_value_pct: float
+    invalid_value_pct: float
+    schema_errors: list[dict[str, Any]] = []
+    quality_warnings: list[dict[str, Any]] = []
+    column_results: list[ColumnValidationResult] = []
+    overall_status: str
+
+
+@router.get("/data-quality/schema")
+def get_data_quality_schema_contract(
+    current_user: UserContext = Depends(require_roles(["Admin", "Analyst", "RetentionManager", "ModelManager", "Operations", "Viewer"])),
+):
+    """GET /api/v1/data-quality/schema — Return authoritative schema and feature contract versions."""
+    return get_schema_contract_metadata()
+
+
+@router.post("/data-quality/validate-batch", response_model=BatchValidationReportResponse)
+def validate_batch_dataset(
+    payload: BatchValidationRequest,
+    current_user: UserContext = Depends(require_roles(["Admin", "Analyst", "RetentionManager", "ModelManager", "Operations"])),
+):
+    """POST /api/v1/data-quality/validate-batch — Validate a batch dataset against the schema contract without PII."""
+    import pandas as pd
+
+    df = pd.DataFrame(payload.records)
+    engine = DataQualityEngine()
+    report = engine.validate_dataset(
+        df,
+        dataset_id=payload.dataset_id,
+        strict_unexpected_columns=payload.strict_unexpected_columns,
+    )
+    return BatchValidationReportResponse(**{k: v for k, v in report.items() if k != "invalid_row_indices"})
 
 
 @router.get("/data-quality", response_model=DataQualityReportResponse)

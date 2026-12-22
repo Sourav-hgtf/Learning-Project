@@ -29,6 +29,13 @@ from ml_engine.config import (
 )
 from ml_engine.pipelines.evaluation import evaluate_classifier
 from ml_engine.registry.model_registry import ModelRegistry
+from ml_engine.schema import (
+    FEATURE_CONTRACT_VERSION,
+    PROCESSED_FEATURE_SCHEMA,
+    SCHEMA_VERSION,
+    DataValidationError,
+    validate_dataframe,
+)
 
 
 def build_preprocessor() -> ColumnTransformer:
@@ -68,6 +75,22 @@ def train_churn_classification_pipeline(
         processed_data_path = PROCESSED_DATA_DIR / "customer_features.parquet"
 
     df = pd.read_parquet(processed_data_path)
+
+    # TASK 5: Validate training dataset against centralized schema before training
+    validation_report = validate_dataframe(
+        df,
+        schema_spec=PROCESSED_FEATURE_SCHEMA,
+        dataset_id=f"training:{data_source}",
+        strict_unexpected_columns=False,
+        require_unique_customer_id=True,
+        require_target=True,
+    )
+    if validation_report["schema_errors"] or validation_report["invalid_records"] > 0:
+        raise DataValidationError(
+            f"Training dataset failed schema validation (status={validation_report['overall_status']}, "
+            f"invalid_records={validation_report['invalid_records']}, "
+            f"schema_errors={validation_report['schema_errors']})."
+        )
     
     # Feature columns used in model
     feature_cols = [c for c in df.columns if c not in ["customer_id", "name", "phone", "email", TARGET_COL]]
@@ -140,6 +163,8 @@ def train_churn_classification_pipeline(
                 "data_source": data_source,
             },
             promote=True,
+            schema_version=SCHEMA_VERSION,
+            feature_contract_version=FEATURE_CONTRACT_VERSION,
         )
 
     return {
@@ -147,6 +172,8 @@ def train_churn_classification_pipeline(
         "best_model_name": best_model_name,
         "promoted_version": version_str,
         "data_source": data_source,
+        "schema_version": SCHEMA_VERSION,
+        "feature_contract_version": FEATURE_CONTRACT_VERSION,
         "metrics_summary": eval_results,
     }
 

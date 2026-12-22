@@ -4,6 +4,7 @@ from backend.app.db.repositories.monitoring_repo import MonitoringRepository, Pe
 from backend.app.db.repositories.customer_repo import CustomerRepository
 from backend.app.db.repositories.segment_repo import SegmentRepository
 from backend.app.db.repositories.user_repo import UserRepository
+from backend.app.db.repositories.scoring_run_repo import ScoringRunRepository
 
 __all__ = [
     "AuditRepository",
@@ -13,4 +14,5 @@ __all__ = [
     "CustomerRepository",
     "SegmentRepository",
     "UserRepository",
+    "ScoringRunRepository",
 ]

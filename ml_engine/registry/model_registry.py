@@ -13,12 +13,46 @@ import joblib
 from ml_engine.config import MODEL_REGISTRY_DIR
 
 
+LIFECYCLE_STAGES = (
+    "TRAINED",
+    "VALIDATED",
+    "APPROVED",
+    "STAGING",
+    "PRODUCTION",
+    "RETIRED",
+)
+
+_ALLOWED_LIFECYCLE_TRANSITIONS: dict[str, set[str]] = {
+    "TRAINED": {"VALIDATED", "RETIRED"},
+    "VALIDATED": {"APPROVED", "RETIRED"},
+    "APPROVED": {"STAGING", "PRODUCTION", "RETIRED"},
+    "STAGING": {"PRODUCTION", "RETIRED"},
+    "PRODUCTION": {"RETIRED"},
+    "RETIRED": {"APPROVED"},
+}
+
+LEGACY_STATUS_TO_LIFECYCLE: dict[str, str] = {
+    "PROMOTED": "PRODUCTION",
+    "PRODUCTION": "PRODUCTION",
+    "CANDIDATE": "APPROVED",
+    "APPROVED": "APPROVED",
+    "VALIDATED": "VALIDATED",
+    "STAGING": "STAGING",
+    "TRAINED": "TRAINED",
+    "RETIRED": "RETIRED",
+}
+
+
 class ModelNotFoundError(ValueError):
     """Raised when no active or requested model version exists in the registry."""
 
 
 class RegistryCorruptedError(ValueError):
     """Raised when registry metadata is malformed, unreadable, or inconsistent."""
+
+
+class LifecycleTransitionError(ValueError):
+    """Raised when an invalid model lifecycle transition or unapproved promotion is requested."""
 
 
 def compute_file_sha256(filepath: Path | str) -> str:
@@ -89,6 +123,8 @@ class ModelRegistry:
         hyperparameters: dict[str, Any],
         promote: bool = False,
         evaluation_run_id: str | None = None,
+        schema_version: str | None = None,
+        feature_contract_version: str | None = None,
     ) -> str:
         """Register a trained model artifact, SHA-256 checksum, and its metadata."""
         artifact_filename = f"{model_name}_{version}.joblib"
@@ -99,6 +135,10 @@ class ModelRegistry:
         sha256_hash = compute_file_sha256(artifact_path)
 
         meta = self._load_metadata()
+        has_metrics = isinstance(metrics, dict) and any(
+            isinstance(metrics.get(k), (int, float)) for k in ("precision", "recall", "f1", "roc_auc", "pr_auc")
+        )
+        lifecycle_stage = "PRODUCTION" if promote else ("APPROVED" if has_metrics else "TRAINED")
         meta["models"][version] = {
             "model_name": model_name,
             "version": version,
@@ -106,17 +146,21 @@ class ModelRegistry:
             "sha256": sha256_hash,
             "registered_at": datetime.now(timezone.utc).isoformat(),
             "evaluation_run_id": evaluation_run_id or f"eval-{version}",
+            "schema_version": schema_version,
+            "feature_contract_version": feature_contract_version,
             "metrics": metrics,
             "feature_names": feature_names,
             "hyperparameters": hyperparameters,
             "status": "PROMOTED" if promote else "CANDIDATE",
+            "lifecycle_stage": lifecycle_stage,
         }
 
         if promote:
-            # Demote previously promoted models
+            # Demote/retire previously promoted models
             for v, m_info in meta["models"].items():
                 if v != version and isinstance(m_info, dict) and m_info.get("status") == "PROMOTED":
                     m_info["status"] = "CANDIDATE"
+                    m_info["lifecycle_stage"] = "RETIRED"
             meta["promoted_version"] = version
 
         self._save_metadata(meta)
@@ -207,8 +251,23 @@ class ModelRegistry:
             models.append(m_info)
         return models
 
-    def promote_model(self, version: str) -> dict[str, Any]:
-        """Promote a specific model version to production after verifying artifact presence."""
+    @staticmethod
+    def resolve_lifecycle_stage(m_info: dict[str, Any]) -> str:
+        """Resolve canonical lifecycle stage from explicit stage or legacy status."""
+        raw_stage = m_info.get("lifecycle_stage")
+        if isinstance(raw_stage, str) and raw_stage.upper() in LIFECYCLE_STAGES:
+            return raw_stage.upper()
+        raw_status = str(m_info.get("status", "CANDIDATE")).upper()
+        return LEGACY_STATUS_TO_LIFECYCLE.get(raw_status, "TRAINED")
+
+    def transition_lifecycle(self, version: str, target_stage: str) -> dict[str, Any]:
+        """Transition a model version along the validated lifecycle."""
+        target = target_stage.strip().upper()
+        if target not in LIFECYCLE_STAGES:
+            raise LifecycleTransitionError(
+                f"Invalid lifecycle stage '{target_stage}'. Must be one of {LIFECYCLE_STAGES}."
+            )
+
         meta = self._load_metadata()
         if version not in meta["models"]:
             raise ModelNotFoundError(f"Version '{version}' not found.")
@@ -216,6 +275,56 @@ class ModelRegistry:
         m_info = meta["models"][version]
         if not isinstance(m_info, dict):
             raise RegistryCorruptedError(f"Metadata for version '{version}' is corrupted.")
+
+        current_stage = self.resolve_lifecycle_stage(m_info)
+        if current_stage != target and target not in _ALLOWED_LIFECYCLE_TRANSITIONS.get(current_stage, set()):
+            raise LifecycleTransitionError(
+                f"Invalid lifecycle transition for '{version}': {current_stage} -> {target}."
+            )
+
+        if target in {"VALIDATED", "APPROVED", "STAGING", "PRODUCTION"}:
+            metrics = m_info.get("metrics")
+            if not isinstance(metrics, dict) or not any(
+                isinstance(metrics.get(k), (int, float)) for k in ("precision", "recall", "f1", "roc_auc", "pr_auc")
+            ):
+                raise LifecycleTransitionError(
+                    f"Cannot transition '{version}' to {target}: evaluation metrics are required."
+                )
+
+        if target in {"STAGING", "PRODUCTION"} and not self.verify_integrity(version):
+            raise LifecycleTransitionError(
+                f"Cannot transition '{version}' to {target}: SHA-256 artifact integrity verification failed."
+            )
+
+        if target == "PRODUCTION":
+            return self.promote_model(version)
+
+        m_info["lifecycle_stage"] = target
+        if target == "RETIRED":
+            m_info["status"] = "RETIRED"
+            if meta.get("promoted_version") == version:
+                meta["promoted_version"] = None
+        else:
+            m_info["status"] = "CANDIDATE"
+
+        self._save_metadata(meta)
+        return m_info
+
+    def promote_model(self, version: str) -> dict[str, Any]:
+        """Promote an eligible model version to production after verifying artifact presence."""
+        meta = self._load_metadata()
+        if version not in meta["models"]:
+            raise ModelNotFoundError(f"Version '{version}' not found.")
+
+        m_info = meta["models"][version]
+        if not isinstance(m_info, dict):
+            raise RegistryCorruptedError(f"Metadata for version '{version}' is corrupted.")
+
+        current_stage = self.resolve_lifecycle_stage(m_info)
+        if current_stage in {"TRAINED", "RETIRED"}:
+            raise LifecycleTransitionError(
+                f"Model '{version}' in stage '{current_stage}' must be VALIDATED/APPROVED before production promotion."
+            )
 
         art_path = self._resolve_artifact_path(m_info)
         if not art_path.exists():
@@ -231,7 +340,14 @@ class ModelRegistry:
 
         for v, info in meta["models"].items():
             if isinstance(info, dict):
-                info["status"] = "PROMOTED" if v == version else "CANDIDATE"
+                if v == version:
+                    info["status"] = "PROMOTED"
+                    info["lifecycle_stage"] = "PRODUCTION"
+                else:
+                    was_promoted = info.get("status") == "PROMOTED" or info.get("lifecycle_stage") == "PRODUCTION"
+                    info["status"] = "CANDIDATE"
+                    if was_promoted:
+                        info["lifecycle_stage"] = "RETIRED"
 
         meta["promoted_version"] = version
         self._save_metadata(meta)
