@@ -1,156 +1,172 @@
-import React from 'react';
-import { BarChart3, TrendingUp, TrendingDown, HelpCircle, Info, Scale, ShieldCheck } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import { useQuery } from '@tanstack/react-query';
+import { getCustomers, getCustomerDetail } from '../api/customers';
+import { StatusBadge } from '../components/common/StatusBadge';
+import { BarChart3, Info, Scale, ShieldCheck, AlertTriangle, Search } from 'lucide-react';
 import { ResponsiveContainer, BarChart, Bar, XAxis, YAxis, Tooltip, CartesianGrid, Cell, ReferenceLine } from 'recharts';
 
 export const Explainability: React.FC = () => {
-  const globalRiskDrivers = [
-    { feature: 'Voice Usage Drop (%)', impact: +0.42, category: 'Usage & Engagement', raw: 'usage_drop_call_pct' },
-    { feature: 'Customer Service Calls', impact: +0.38, category: 'Customer Support', raw: 'support_calls_m1' },
-    { feature: 'Contract: Month-to-Month', impact: +0.31, category: 'Contract & Plan', raw: 'contract_type_Month-to-Month' },
-    { feature: 'High Monthly Charges', impact: +0.22, category: 'Billing & Pricing', raw: 'monthly_charges' },
-    { feature: 'Data Usage Drop (%)', impact: +0.18, category: 'Usage & Engagement', raw: 'usage_drop_data_pct' },
-    { feature: 'Customer Tenure (>24m)', impact: -0.28, category: 'Tenure & Loyalty', raw: 'tenure_months' },
-    { feature: 'Payment: Auto-Debit', impact: -0.21, category: 'Billing & Pricing', raw: 'payment_method_Auto-Debit' },
-    { feature: 'Plan: Postpaid Premium', impact: -0.15, category: 'Contract & Plan', raw: 'plan_tier_Postpaid Premium' },
-  ];
+  const [selectedCustomerId, setSelectedCustomerId] = useState('');
+
+  const customersQuery = useQuery({
+    queryKey: ['explainability-customers'],
+    queryFn: () => getCustomers({ page: 1, page_size: 20, sort_by: 'churn_probability', sort_order: 'desc' }),
+    retry: false,
+  });
+
+  const customerItems = customersQuery.data?.items ?? [];
+
+  useEffect(() => {
+    if (!selectedCustomerId && customerItems.length > 0) {
+      setSelectedCustomerId(customerItems[0].customer_id);
+    }
+  }, [customerItems, selectedCustomerId]);
+
+  const detailQuery = useQuery({
+    queryKey: ['explainability-customer-detail', selectedCustomerId],
+    queryFn: () => getCustomerDetail(selectedCustomerId, false),
+    enabled: !!selectedCustomerId,
+    retry: false,
+  });
+
+  const shapDrivers = (detailQuery.data?.top_shap_features || []).map((f) => ({
+    feature: f.feature,
+    importance: f.importance,
+  }));
 
   return (
     <div className="p-8 space-y-8 max-w-7xl mx-auto">
       <div>
         <h1 className="text-2xl font-bold tracking-tight text-white flex items-center space-x-2">
           <BarChart3 className="w-6 h-6 text-[#F5A623]" />
-          <span>SHAP Explainable AI & Decision Intelligence</span>
+          <span>SHAP Explainable AI &amp; Decision Intelligence</span>
         </h1>
         <p className="text-xs text-gray-400 mt-1">
-          Population-wide feature importance and tree-based SHAP (SHapley Additive exPlanations) attributions explaining churn risk.
+          Distinguishes population-level global explainability from individual customer-level SHAP attributions returned by the backend.
         </p>
       </div>
 
-      {/* Summary Explanation Card */}
-      <div className="dark-card p-6 bg-gradient-to-r from-surface to-surfaceElevated border-[#F5A623]/30">
-        <div className="flex items-center space-x-2 text-[#F5A623] font-bold text-sm mb-2">
-          <HelpCircle className="w-4 h-4" />
-          <span>AI Explanation Summary & Decision Transparency</span>
+      {/* Section 1: Global Model Explainability (Explicit Unavailable State) */}
+      <div className="dark-card p-6 border-amber-500/30 space-y-3">
+        <div className="flex items-center justify-between flex-wrap gap-2">
+          <div className="flex items-center space-x-2 text-[#F5A623] font-bold text-sm">
+            <Scale className="w-4 h-4" />
+            <span>Global Model Explainability (Population-Wide)</span>
+          </div>
+          <span className="text-[11px] font-mono px-2.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30">
+            GLOBAL_SHAP_UNAVAILABLE
+          </span>
         </div>
-        <p className="text-xs text-gray-200 leading-relaxed">
-          Across the entire subscriber population, high churn risk is primarily driven by <strong>declining call usage (-32% avg drop)</strong>,{' '}
-          <strong>frequent support contacts (3+ calls in recent month)</strong>, and <strong>month-to-month contract commitments</strong>.{' '}
-          Conversely, <strong>long customer tenure (&gt;24 months)</strong>, <strong>multi-month contract commitments</strong>, and <strong>automatic billing</strong> act as key protective factors.
+        <p className="text-xs text-gray-300 leading-relaxed">
+          Global population-wide SHAP feature importance is currently <strong>unavailable</strong> because no global SHAP aggregation endpoint is exposed by the backend. Individual customer SHAP values below explain a single subscriber&apos;s prediction and must not be interpreted as global model importance.
         </p>
       </div>
 
-      {/* SHAP Horizontal Bar Chart */}
-      <div className="dark-card p-6 space-y-4">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-          <h2 className="text-sm font-bold text-white uppercase tracking-wider flex items-center space-x-2">
-            <Scale className="w-4 h-4 text-[#F5A623]" />
-            <span>Global SHAP Feature Importance & Directionality</span>
-          </h2>
-          <div className="flex items-center space-x-4 text-xs">
-            <span className="flex items-center space-x-1.5">
-              <span className="w-3 h-3 rounded bg-red-500"></span>
-              <span className="text-gray-300">Increases Churn Risk (+)</span>
-            </span>
-            <span className="flex items-center space-x-1.5">
-              <span className="w-3 h-3 rounded bg-emerald-500"></span>
-              <span className="text-gray-300">Reduces Churn Risk (-)</span>
-            </span>
+      {/* Section 2: Genuine Customer-Level SHAP Explanations */}
+      <div className="dark-card p-6 space-y-5">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div>
+            <h2 className="text-sm font-bold text-white uppercase tracking-wider">
+              Customer-Level SHAP Attributions (Live Backend Data)
+            </h2>
+            <p className="text-xs text-gray-400 mt-0.5">
+              Select a subscriber from the database to inspect stored per-customer SHAP feature contributions.
+            </p>
+          </div>
+
+          <div className="flex items-center space-x-2">
+            <Search className="w-4 h-4 text-gray-400" />
+            <select
+              value={selectedCustomerId}
+              onChange={(e) => setSelectedCustomerId(e.target.value)}
+              disabled={customersQuery.isLoading || customerItems.length === 0}
+              className="bg-[#1A1D24] border border-[#272B36] rounded-lg px-3 py-2 text-xs text-white font-mono focus:outline-none focus:border-[#F5A623]"
+            >
+              {customerItems.length === 0 ? (
+                <option value="">No customers available</option>
+              ) : (
+                customerItems.map((c) => (
+                  <option key={c.customer_id} value={c.customer_id}>
+                    {c.customer_id} ({c.risk_tier} — {(c.churn_probability * 100).toFixed(1)}%)
+                  </option>
+                ))
+              )}
+            </select>
           </div>
         </div>
 
-        <div className="h-80">
-          <ResponsiveContainer width="100%" height="100%">
-            <BarChart layout="vertical" data={globalRiskDrivers} margin={{ top: 10, right: 30, left: 160, bottom: 5 }}>
-              <CartesianGrid strokeDasharray="3 3" stroke="#1f2d47" />
-              <XAxis type="number" stroke="#6b7280" fontSize={11} tickFormatter={(val) => `${(val * 100).toFixed(0)}%`} />
-              <YAxis dataKey="feature" type="category" stroke="#9ca3af" fontSize={11} tickLine={false} width={150} />
-              <Tooltip
-                contentStyle={{ backgroundColor: '#111726', borderColor: '#1f2d47', borderRadius: '8px', color: '#fff' }}
-                formatter={(val: any) => [`${(Number(val) * 100).toFixed(1)}% SHAP Contribution`, 'Impact']}
-              />
-              <ReferenceLine x={0} stroke="#4b5563" />
-              <Bar dataKey="impact" radius={[0, 4, 4, 0]}>
-                {globalRiskDrivers.map((entry, index) => (
-                  <Cell key={`cell-${index}`} fill={entry.impact > 0 ? '#ef4444' : '#10b981'} />
-                ))}
-              </Bar>
-            </BarChart>
-          </ResponsiveContainer>
-        </div>
+        {customersQuery.isError ? (
+          <div className="p-6 bg-red-950/30 border border-red-500/30 rounded-lg text-xs text-red-300 flex items-center space-x-2">
+            <AlertTriangle className="w-4 h-4 text-red-400 shrink-0" />
+            <span>
+              Failed to load customers: {customersQuery.error instanceof Error ? customersQuery.error.message : 'Backend error'}
+            </span>
+          </div>
+        ) : detailQuery.isLoading ? (
+          <div className="p-10 text-center text-gray-400 text-xs">Loading customer-level SHAP attributions...</div>
+        ) : detailQuery.isError ? (
+          <div className="p-6 bg-red-950/30 border border-red-500/30 rounded-lg text-xs text-red-300 flex items-center space-x-2">
+            <AlertTriangle className="w-4 h-4 text-red-400 shrink-0" />
+            <span>
+              Failed to load customer explanation: {detailQuery.error instanceof Error ? detailQuery.error.message : 'Backend error'}
+            </span>
+          </div>
+        ) : !detailQuery.data ? (
+          <div className="p-10 text-center text-gray-400 text-xs">Select a customer to view stored SHAP attributions.</div>
+        ) : (
+          <div className="space-y-4">
+            <div className="flex flex-wrap items-center gap-3 text-xs bg-[#1A1D24] p-3 rounded-lg border border-[#272B36]">
+              <span className="font-mono font-bold text-blue-400">{detailQuery.data.customer_id}</span>
+              <StatusBadge status={detailQuery.data.risk_tier} size="sm" />
+              <span className="text-gray-300">
+                Churn Probability: <strong>{(detailQuery.data.churn_probability * 100).toFixed(1)}%</strong>
+              </span>
+            </div>
+
+            {shapDrivers.length > 0 ? (
+              <div className="h-72">
+                <ResponsiveContainer width="100%" height="100%">
+                  <BarChart layout="vertical" data={shapDrivers} margin={{ top: 10, right: 30, left: 160, bottom: 5 }}>
+                    <CartesianGrid strokeDasharray="3 3" stroke="#1f2d47" />
+                    <XAxis type="number" stroke="#6b7280" fontSize={11} />
+                    <YAxis dataKey="feature" type="category" stroke="#9ca3af" fontSize={11} tickLine={false} width={150} />
+                    <Tooltip
+                      contentStyle={{ backgroundColor: '#111726', borderColor: '#1f2d47', borderRadius: '8px', color: '#fff' }}
+                    />
+                    <ReferenceLine x={0} stroke="#4b5563" />
+                    <Bar dataKey="importance" radius={[0, 4, 4, 0]}>
+                      {shapDrivers.map((entry, index) => (
+                        <Cell key={`cell-${index}`} fill={entry.importance > 0 ? '#ef4444' : '#10b981'} />
+                      ))}
+                    </Bar>
+                  </BarChart>
+                </ResponsiveContainer>
+              </div>
+            ) : (
+              <div className="p-8 text-center bg-[#151821] border border-[#272B36] rounded-lg space-y-1">
+                <p className="text-sm font-semibold text-gray-300">Customer SHAP Explanation Unavailable</p>
+                <p className="text-xs text-gray-500">
+                  No stored SHAP feature contributions were returned for {detailQuery.data.customer_id}.
+                </p>
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
-      {/* Factors Comparison Grid */}
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-        {/* Top Factors Increasing Churn */}
-        <div className="dark-card p-6 border-red-500/30 space-y-3">
-          <div className="flex items-center space-x-2 text-red-400 font-bold text-sm">
-            <TrendingUp className="w-4 h-4" />
-            <span>Top Factors Increasing Churn Risk (Risk Escalators)</span>
-          </div>
-
-          <div className="space-y-2 text-xs">
-            <div className="bg-surfaceElevated p-3 rounded-lg border border-border/80 flex justify-between">
-              <span className="text-gray-300 font-medium">Voice Usage Drop-off (&gt;30%)</span>
-              <span className="font-bold text-red-400">+42% Risk Impact</span>
-            </div>
-            <div className="bg-surfaceElevated p-3 rounded-lg border border-border/80 flex justify-between">
-              <span className="text-gray-300 font-medium">Support Contacts (&gt;3 calls)</span>
-              <span className="font-bold text-red-400">+38% Risk Impact</span>
-            </div>
-            <div className="bg-surfaceElevated p-3 rounded-lg border border-border/80 flex justify-between">
-              <span className="text-gray-300 font-medium">Month-to-Month Contract</span>
-              <span className="font-bold text-red-400">+31% Risk Impact</span>
-            </div>
-            <div className="bg-surfaceElevated p-3 rounded-lg border border-border/80 flex justify-between">
-              <span className="text-gray-300 font-medium">High Monthly Charges (&gt;₹899)</span>
-              <span className="font-bold text-red-400">+22% Risk Impact</span>
-            </div>
-          </div>
-        </div>
-
-        {/* Top Factors Reducing Churn */}
-        <div className="dark-card p-6 border-emerald-500/30 space-y-3">
-          <div className="flex items-center space-x-2 text-emerald-400 font-bold text-sm">
-            <TrendingDown className="w-4 h-4" />
-            <span>Top Factors Reducing Churn Risk (Protective Anchors)</span>
-          </div>
-
-          <div className="space-y-2 text-xs">
-            <div className="bg-surfaceElevated p-3 rounded-lg border border-border/80 flex justify-between">
-              <span className="text-gray-300 font-medium">Long Customer Tenure (&gt;24 months)</span>
-              <span className="font-bold text-emerald-400">-28% Risk Impact</span>
-            </div>
-            <div className="bg-surfaceElevated p-3 rounded-lg border border-border/80 flex justify-between">
-              <span className="text-gray-300 font-medium">Automatic Credit Card / UPI Billing</span>
-              <span className="font-bold text-emerald-400">-21% Risk Impact</span>
-            </div>
-            <div className="bg-surfaceElevated p-3 rounded-lg border border-border/80 flex justify-between">
-              <span className="text-gray-300 font-medium">Postpaid Premium / Family Plan</span>
-              <span className="font-bold text-emerald-400">-15% Risk Impact</span>
-            </div>
-            <div className="bg-surfaceElevated p-3 rounded-lg border border-border/80 flex justify-between">
-              <span className="text-gray-300 font-medium">One / Two Year Contract Commitment</span>
-              <span className="font-bold text-emerald-400">-12% Risk Impact</span>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      {/* Decision Transparency & Methodology Card */}
+      {/* Methodology Note */}
       <div className="dark-card p-6 space-y-3 border-border">
         <div className="flex items-center space-x-2 text-white font-bold text-sm">
           <ShieldCheck className="w-4 h-4 text-emerald-400" />
-          <span>Decision Transparency & Business Rules Integration</span>
+          <span>Decision Transparency &amp; Methodology</span>
         </div>
-        <p className="text-xs text-gray-300 leading-relaxed">
-          The explainability pipeline connects directly with the business decision engine. Churn probability predictions are evaluated against the authoritative 50% intervention threshold. High and Critical risk tiers trigger automated retention interventions configured in the rules matrix, ensuring complete operational traceability from raw data to business action.
-        </p>
         <div className="p-3 bg-[#151821] rounded-lg border border-[#272B36] flex items-center space-x-2 text-xs text-gray-400">
           <Info className="w-4 h-4 text-gray-500 shrink-0" />
-          <span><strong>Methodology Note:</strong> Feature contributions explain the model's mathematical prediction; they do not prove causation.</span>
+          <span>
+            <strong>Methodology Note:</strong> Feature contributions explain an individual prediction&apos;s mathematical drivers; they do not prove causation or represent global feature importance.
+          </span>
         </div>
       </div>
     </div>
   );
 };
-

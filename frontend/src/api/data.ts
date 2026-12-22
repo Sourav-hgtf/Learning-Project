@@ -1,5 +1,4 @@
 import { fetchApi } from './client';
-import type { DataOverviewMetrics } from '../types';
 
 export interface ScoringJobResponse {
   job_id: string;
@@ -14,10 +13,6 @@ export interface ScoringJobResponse {
   model_version?: string | null;
   message: string;
 }
-
-export const getDataOverview = async (): Promise<DataOverviewMetrics> => {
-  return fetchApi<DataOverviewMetrics>(`/data/overview`);
-};
 
 export const triggerDataRefresh = async (): Promise<ScoringJobResponse> => {
   return fetchApi<ScoringJobResponse>(`/scoring-jobs`, {
