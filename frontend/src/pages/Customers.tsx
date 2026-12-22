@@ -16,7 +16,7 @@ export const Customers: React.FC<CustomersPageProps> = ({ currentRole }) => {
   const [planFilter, setPlanFilter] = useState<string>('');
   const [search, setSearch] = useState<string>('');
 
-  const { data, isLoading, refetch } = useQuery<CustomerPaginatedResponse>({
+  const { data, isLoading, isError, error, refetch } = useQuery<CustomerPaginatedResponse>({
     queryKey: ['customers', page, riskFilter, planFilter, search],
     queryFn: () => {
       const params = new URLSearchParams({
@@ -84,9 +84,10 @@ export const Customers: React.FC<CustomersPageProps> = ({ currentRole }) => {
               className="bg-background border border-border text-sm text-gray-200 rounded-lg px-3 py-2 focus:outline-none"
             >
               <option value="">All Risk Tiers</option>
-              <option value="High">High Risk (&ge;70%)</option>
-              <option value="Medium">Medium Risk (35-70%)</option>
-              <option value="Low">Low Risk (&lt;35%)</option>
+              <option value="Critical">Critical Risk</option>
+              <option value="High">High Risk</option>
+              <option value="Medium">Medium Risk</option>
+              <option value="Low">Low Risk</option>
             </select>
           </div>
 
@@ -108,6 +109,12 @@ export const Customers: React.FC<CustomersPageProps> = ({ currentRole }) => {
       <div className="bg-surface border border-border rounded-xl shadow-lg overflow-hidden">
         {isLoading ? (
           <div className="p-12 text-center text-gray-400">Loading subscribers...</div>
+        ) : isError ? (
+          <div className="p-10 text-center text-red-300 text-xs font-mono">
+            Failed to load customers: {error instanceof Error ? error.message : 'Backend error'}
+          </div>
+        ) : !data || data.items.length === 0 ? (
+          <div className="p-12 text-center text-gray-400 text-sm">No matching subscribers found.</div>
         ) : (
           <div className="overflow-x-auto">
             <table className="w-full text-left text-sm text-gray-300">

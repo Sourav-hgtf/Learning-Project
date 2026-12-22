@@ -135,9 +135,13 @@ export interface ScoringJobResponse {
   job_type: string;
   status: string;
   started_at: string;
-  completed_at?: any;
-  records_processed?: number;
-  message?: string;
+  completed_at?: string | null;
+  records_processed: number;
+  records_succeeded: number;
+  records_failed: number;
+  scoring_run_id?: string | null;
+  model_version?: string | null;
+  message: string;
 }
 
 export interface ScoringJobTriggerRequest {

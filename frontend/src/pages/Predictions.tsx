@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { predictCustomerChurn, ChurnPredictionResult } from '../api/predictions';
 import { getCustomers } from '../api/customers';
@@ -43,6 +43,10 @@ export const Predictions: React.FC = () => {
   const navigate = useNavigate();
   const [selectedCustomerId, setSelectedCustomerId] = useState('');
   const [activeSearchId, setActiveSearchId] = useState('');
+  const activeSearchIdRef = useRef('');
+  const latestRequestSeqRef = useRef(0);
+  const [isLoadingPrediction, setIsLoadingPrediction] = useState(false);
+  const [latestError, setLatestError] = useState<unknown>(null);
   const [result, setResult] = useState<ChurnPredictionResult | null>(null);
 
   const queryClient = useQueryClient();
@@ -66,47 +70,67 @@ export const Predictions: React.FC = () => {
   });
 
   const mutation = useMutation({
-    mutationFn: (id: string) => predictCustomerChurn(id),
+    mutationFn: ({ customerId }: { customerId: string; requestId: number }) =>
+      predictCustomerChurn(customerId),
     onSuccess: (data, variables) => {
-      // Defensive Validation: Only set result if returned payload customer_id matches active request ID
-      if (data && data.customer_id.toLowerCase() === variables.toLowerCase()) {
+      // Only the latest monotonic request identity may update result or clear loading state
+      if (variables.requestId !== latestRequestSeqRef.current) {
+        return;
+      }
+      const currentTarget = activeSearchIdRef.current.trim().toLowerCase();
+      setIsLoadingPrediction(false);
+      if (
+        data &&
+        variables.customerId.trim().toLowerCase() === currentTarget &&
+        data.customer_id.trim().toLowerCase() === currentTarget
+      ) {
+        setLatestError(null);
         setResult(data);
         queryClient.invalidateQueries({ queryKey: ['prediction-history'] });
       }
     },
-    onError: () => {
-      setResult(null); // Clear stale prediction state on API/Model failure
+    onError: (err, variables) => {
+      if (variables.requestId !== latestRequestSeqRef.current) {
+        return;
+      }
+      setIsLoadingPrediction(false);
+      setResult(null);
+      setLatestError(err);
     },
   });
+
+  const submitPredictionLookup = (customerId: string) => {
+    const cleanId = customerId.trim();
+    if (!cleanId) return;
+    const requestId = ++latestRequestSeqRef.current;
+    activeSearchIdRef.current = cleanId;
+    setActiveSearchId(cleanId);
+    setResult(null); // Immediately clear previous prediction state
+    setLatestError(null);
+    setIsLoadingPrediction(true);
+    mutation.mutate({ customerId: cleanId, requestId });
+  };
 
   // Use a live subscriber from the current database rather than a stale fixture ID.
   useEffect(() => {
     const firstCustomerId = customerProfiles[0]?.customer_id;
     if (!firstCustomerId || activeSearchId) return;
     setSelectedCustomerId(firstCustomerId);
-    setActiveSearchId(firstCustomerId);
-    mutation.mutate(firstCustomerId);
+    submitPredictionLookup(firstCustomerId);
   }, [customerProfiles, activeSearchId]);
 
   const handlePredict = (e?: React.FormEvent) => {
     if (e) e.preventDefault();
-    const cleanId = selectedCustomerId.trim();
-    if (cleanId) {
-      setActiveSearchId(cleanId);
-      setResult(null); // Immediately clear previous prediction state
-      mutation.mutate(cleanId);
-    }
+    submitPredictionLookup(selectedCustomerId);
   };
 
   const handleSelectQuickCustomer = (id: string) => {
     setSelectedCustomerId(id);
-    setActiveSearchId(id);
-    setResult(null); // Immediately clear previous prediction state
-    mutation.mutate(id);
+    submitPredictionLookup(id);
   };
 
   const isMatchingCustomer = isPredictionResultMatchingCustomer(result, activeSearchId);
-  const classifiedError = mutation.isError ? classifyPredictionError(mutation.error, activeSearchId) : null;
+  const classifiedError = latestError ? classifyPredictionError(latestError, activeSearchId) : null;
 
   // Prepare chart data from explanation attributions
   const chartData = React.useMemo(() => {
@@ -167,11 +191,11 @@ export const Predictions: React.FC = () => {
 
           <button
             type="submit"
-            disabled={mutation.isPending}
+            disabled={!selectedCustomerId.trim()}
             className="w-full sm:w-auto px-6 py-2.5 rounded-lg bg-[#F5A623] hover:bg-[#E0951C] text-black font-bold text-xs flex items-center justify-center space-x-2 shadow-lg shadow-[#F5A623]/20 transition disabled:opacity-50"
           >
             <Sparkles className="w-4 h-4 text-black" />
-            <span>{mutation.isPending ? 'Loading Stored Snapshot...' : 'Load Stored Prediction'}</span>
+            <span>{isLoadingPrediction ? 'Loading Stored Snapshot...' : 'Load Stored Prediction'}</span>
           </button>
         </form>
 
@@ -244,7 +268,7 @@ export const Predictions: React.FC = () => {
         </div>
       )}
 
-      {mutation.isPending && (
+      {isLoadingPrediction && (
         <div className="dark-card p-12 text-center text-gray-400 flex flex-col items-center justify-center space-y-3 border-[#272B36]">
           <RefreshCw className="w-6 h-6 text-[#F5A623] animate-spin" />
           <span className="text-xs font-semibold">
@@ -254,7 +278,7 @@ export const Predictions: React.FC = () => {
       )}
 
       {/* Error State */}
-      {classifiedError && !mutation.isPending && (
+      {classifiedError && !isLoadingPrediction && (
         <div className="dark-card p-8 text-center flex flex-col items-center justify-center space-y-4 border-red-500/40 bg-red-950/20">
           <AlertTriangle className="w-8 h-8 text-red-400" />
           <div className="space-y-1.5">
@@ -274,7 +298,7 @@ export const Predictions: React.FC = () => {
       )}
 
       {/* Synchronized Production ML Prediction Output */}
-      {result && isMatchingCustomer && !mutation.isPending && (
+      {result && isMatchingCustomer && !isLoadingPrediction && (
         <div className="space-y-6">
           {/* SECTION 1: CUSTOMER RISK PROFILE & METADATA */}
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">

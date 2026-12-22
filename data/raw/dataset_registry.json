@@ -264,46 +264,46 @@
     "synthetic_raw_usage": {
       "name": "synthetic_raw_usage",
       "source": "synthetic",
-      "path": "/private/var/folders/rk/hmwcksgn2wgfgmwh94xn78600000gn/T/pytest-of-souravranjansamal/pytest-27/test_9_10_11_ingestion_checksu0/raw_usage.csv",
+      "path": "/private/var/folders/rk/hmwcksgn2wgfgmwh94xn78600000gn/T/pytest-of-souravranjansamal/pytest-28/test_9_10_11_ingestion_checksu0/raw_usage.csv",
       "sha256": "61747faa4185f89f34f3747e3b741c08fa5b2fb1777533b47458b39ae435449a",
       "row_count": 9,
-      "registered_at": "2026-12-22T17:45:42.576238+00:00",
+      "registered_at": "2026-12-22T18:26:55.109289+00:00",
       "notes": "Synthetic telecom dataset"
     },
     "synthetic_partial_null_email": {
       "name": "synthetic_partial_null_email",
       "source": "synthetic",
-      "path": "/private/var/folders/rk/hmwcksgn2wgfgmwh94xn78600000gn/T/pytest-of-souravranjansamal/pytest-27/test_9_10_11_ingestion_checksu0/partial_null_email.csv",
+      "path": "/private/var/folders/rk/hmwcksgn2wgfgmwh94xn78600000gn/T/pytest-of-souravranjansamal/pytest-28/test_9_10_11_ingestion_checksu0/partial_null_email.csv",
       "sha256": "b4292aecd9a90f2e62a96365af14bacf404bd7e70c3105ac6602a45f8029d4a2",
       "row_count": 1,
-      "registered_at": "2026-12-22T17:45:42.594253+00:00",
+      "registered_at": "2026-12-22T18:26:55.127961+00:00",
       "notes": "Synthetic telecom dataset"
     },
     "synthetic_init": {
       "name": "synthetic_init",
       "source": "synthetic",
-      "path": "/private/var/folders/rk/hmwcksgn2wgfgmwh94xn78600000gn/T/pytest-of-souravranjansamal/pytest-27/test_16_safe_partial_ingestion0/init.csv",
+      "path": "/private/var/folders/rk/hmwcksgn2wgfgmwh94xn78600000gn/T/pytest-of-souravranjansamal/pytest-28/test_16_safe_partial_ingestion0/init.csv",
       "sha256": "b82d47a8a0dac18abd55d9b62b16e205c9b5babc09ad3490d46aeeff57fac9a0",
       "row_count": 2,
-      "registered_at": "2026-12-22T17:45:42.749737+00:00",
+      "registered_at": "2026-12-22T18:26:55.306658+00:00",
       "notes": "Synthetic telecom dataset"
     },
     "synthetic_missing_num": {
       "name": "synthetic_missing_num",
       "source": "synthetic",
-      "path": "/private/var/folders/rk/hmwcksgn2wgfgmwh94xn78600000gn/T/pytest-of-souravranjansamal/pytest-27/test_16_safe_partial_ingestion0/missing_num.csv",
+      "path": "/private/var/folders/rk/hmwcksgn2wgfgmwh94xn78600000gn/T/pytest-of-souravranjansamal/pytest-28/test_16_safe_partial_ingestion0/missing_num.csv",
       "sha256": "035e373527f057098a7eaac8b87fdd1076caecd55364510032179dcd0b307455",
       "row_count": 1,
-      "registered_at": "2026-12-22T17:45:42.761132+00:00",
+      "registered_at": "2026-12-22T18:26:55.318068+00:00",
       "notes": "Synthetic telecom dataset"
     },
     "synthetic_explicit_zero": {
       "name": "synthetic_explicit_zero",
       "source": "synthetic",
-      "path": "/private/var/folders/rk/hmwcksgn2wgfgmwh94xn78600000gn/T/pytest-of-souravranjansamal/pytest-27/test_16_safe_partial_ingestion0/explicit_zero.csv",
+      "path": "/private/var/folders/rk/hmwcksgn2wgfgmwh94xn78600000gn/T/pytest-of-souravranjansamal/pytest-28/test_16_safe_partial_ingestion0/explicit_zero.csv",
       "sha256": "55d357618db125c7eaa0a0cbf588c99e79cc3c505ee2768daca7d4b7982137b5",
       "row_count": 1,
-      "registered_at": "2026-12-22T17:45:42.771564+00:00",
+      "registered_at": "2026-12-22T18:26:55.328499+00:00",
       "notes": "Synthetic telecom dataset"
     }
   }
