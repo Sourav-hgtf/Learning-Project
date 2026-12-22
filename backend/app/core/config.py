@@ -1,6 +1,7 @@
 """Backend Configuration Settings and Environment Settings (TASK 10 Hardened, TASK 12 Observability)."""
 
 from pathlib import Path
+import re
 from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -74,6 +75,50 @@ def validate_jwt_secret(secret: str, *, is_production: bool) -> str:
     return normalized
 
 
+SUPPORTED_SYNC_POSTGRES_DRIVERS = {"postgresql+psycopg", "postgresql+psycopg2"}
+
+
+def normalize_database_url(url: str) -> str:
+    """Normalize supported synchronous PostgreSQL/SQLite URLs without exposing credentials."""
+    if not isinstance(url, str) or not url.strip():
+        raise ValueError("DATABASE_URL must be a non-empty string.")
+
+    raw = url.strip()
+    if "://" not in raw:
+        raise ValueError(
+            "DATABASE_URL must include a valid database scheme (e.g., postgresql+psycopg:// or sqlite:///...)."
+        )
+
+    scheme, rest = raw.split("://", 1)
+    scheme_lower = scheme.lower()
+
+    if scheme_lower in {"postgres", "postgresql"}:
+        if not rest:
+            raise ValueError("DATABASE_URL is missing host/database target.")
+        return f"postgresql+psycopg://{rest}"
+
+    if scheme_lower in SUPPORTED_SYNC_POSTGRES_DRIVERS:
+        if not rest:
+            raise ValueError("DATABASE_URL is missing host/database target.")
+        return f"{scheme_lower}://{rest}"
+
+    if scheme_lower.startswith("postgresql+"):
+        raise ValueError(
+            f"Unsupported PostgreSQL driver scheme '{scheme_lower}'. "
+            "This application uses synchronous SQLAlchemy; supported drivers are psycopg and psycopg2."
+        )
+
+    if scheme_lower == "sqlite":
+        if not rest:
+            raise ValueError("SQLite DATABASE_URL is missing database path.")
+        return f"sqlite://{rest}"
+
+    raise ValueError(
+        f"Unsupported database URL scheme '{scheme_lower}'. "
+        "Supported schemes: postgresql, postgresql+psycopg, postgresql+psycopg2, postgres, sqlite."
+    )
+
+
 class Settings(BaseSettings):
     PROJECT_NAME: str = "Telecom Customer Churn Analysis Platform"
     VERSION: str = "1.0.0"
@@ -115,6 +160,8 @@ class Settings(BaseSettings):
                 "Configure an explicit signing secret."
             )
 
+        normalize_database_url(self.DATABASE_URL)
+
         return self
 
     ALLOWED_ORIGINS: str = "http://localhost:5173,http://127.0.0.1:5173,http://localhost:3000,http://localhost:8000"
@@ -135,12 +182,7 @@ class Settings(BaseSettings):
     
     @property
     def get_database_url(self) -> str:
-        url = self.DATABASE_URL
-        if url.startswith("postgres://"):
-            url = url.replace("postgres://", "postgresql+psycopg://", 1)
-        elif url.startswith("postgresql://") and not (url.startswith("postgresql+") or url.startswith("postgresql:")):
-            url = url.replace("postgresql://", "postgresql+psycopg://", 1)
-        return url
+        return normalize_database_url(self.DATABASE_URL)
 
     # ── Rate Limiting & Abuse Protection (TASK 19) ───────────────────────────
     RATE_LIMIT_ENABLED: bool = True

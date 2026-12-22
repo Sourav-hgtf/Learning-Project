@@ -1,0 +1,37 @@
+# Version control & editor metadata
+.git/
+.github/
+.vscode/
+.idea/
+.DS_Store
+
+# Python environments & caches
+.venv/
+venv/
+env/
+ENV/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Local secrets & environment files
+.env
+.env.*
+
+# Frontend dependencies & build artifacts
+frontend/node_modules/
+frontend/dist/
+node_modules/
+
+# Tests, docs, logs, and non-runtime reference directories
+tests/
+docs/
+CCATI-main/
+*.log
+*.png
+
+# Mutable runtime ML artifacts & local databases (mounted via volume at runtime)
+data/

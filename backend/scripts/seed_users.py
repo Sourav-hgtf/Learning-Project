@@ -3,13 +3,17 @@
 Creates canonical system users with bcrypt-hashed credentials across all defined roles.
 """
 
+import argparse
+import os
 import sys
+import uuid
 from pathlib import Path
 
 # Ensure project root is in python path
 BASE_DIR = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(BASE_DIR))
 
+from backend.app.core.config import settings
 from backend.app.core.crypto import get_password_hash
 from backend.app.db.base import Base
 from backend.app.db.session import engine, SessionLocal
@@ -77,6 +81,13 @@ SEED_USERS = [
 
 
 def seed_database_users():
+    """Seed development/test demo accounts. Refuses to run in production."""
+    if settings.is_production:
+        raise RuntimeError(
+            "Refusing to seed default/demo users in production. "
+            "Use --bootstrap-admin with explicit environment credentials if initial admin creation is required."
+        )
+
     print("Ensuring database tables exist...")
     Base.metadata.create_all(bind=engine)
 
@@ -114,5 +125,59 @@ def seed_database_users():
         db.close()
 
 
+def bootstrap_production_admin(
+    email: str | None = None,
+    username: str | None = None,
+    password: str | None = None,
+    full_name: str | None = None,
+) -> None:
+    """Create a single admin user from explicitly supplied secure credentials."""
+    admin_email = (email if email is not None else os.getenv("BOOTSTRAP_ADMIN_EMAIL", "")).strip()
+    admin_username = (username if username is not None else os.getenv("BOOTSTRAP_ADMIN_USERNAME", "")).strip()
+    admin_password = password if password is not None else os.getenv("BOOTSTRAP_ADMIN_PASSWORD", "")
+    admin_full_name = (full_name if full_name is not None else os.getenv("BOOTSTRAP_ADMIN_FULL_NAME", "Platform Administrator")).strip()
+
+    if not admin_email or not admin_username or not admin_password:
+        raise ValueError(
+            "BOOTSTRAP_ADMIN_EMAIL, BOOTSTRAP_ADMIN_USERNAME, and BOOTSTRAP_ADMIN_PASSWORD must be explicitly provided."
+        )
+    if len(admin_password) < 12 or admin_password in {u["password"] for u in SEED_USERS}:
+        raise ValueError("Bootstrap admin password must be at least 12 characters and must not be a demo password.")
+
+    db = SessionLocal()
+    repo = UserRepository(db)
+    try:
+        existing = repo.get_by_email(admin_email) or repo.get_by_username(admin_username)
+        if existing:
+            if existing.role != "Admin":
+                raise RuntimeError(
+                    f"Existing non-Admin account found for {admin_email}; refusing to overwrite or escalate role."
+                )
+            print(f"Admin account already exists for {admin_email}; skipping creation.")
+            return
+        repo.create_user(
+            user_id=f"usr-admin-{uuid.uuid4().hex[:12]}",
+            email=admin_email,
+            username=admin_username,
+            full_name=admin_full_name or "Platform Administrator",
+            password_hash=get_password_hash(admin_password),
+            role="Admin",
+            is_active=True,
+        )
+        print(f"Bootstrapped admin user: {admin_email} (Admin)")
+    finally:
+        db.close()
+
+
 if __name__ == "__main__":
-    seed_database_users()
+    parser = argparse.ArgumentParser(description="Seed development users or bootstrap an explicit admin account.")
+    parser.add_argument(
+        "--bootstrap-admin",
+        action="store_true",
+        help="Create an admin user from BOOTSTRAP_ADMIN_* environment variables (safe for production).",
+    )
+    args = parser.parse_args()
+    if args.bootstrap_admin:
+        bootstrap_production_admin()
+    else:
+        seed_database_users()

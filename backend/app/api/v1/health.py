@@ -8,6 +8,17 @@ from ml_engine.registry.model_registry import ModelRegistry
 router = APIRouter()
 
 
+@router.get("/live")
+def liveness_check():
+    """Lightweight liveness probe: confirms the backend process is running without checking external dependencies."""
+    return {
+        "status": "alive",
+        "service": settings.PROJECT_NAME,
+        "version": settings.VERSION,
+        "environment": settings.APP_ENV,
+    }
+
+
 @router.get("/health")
 def health_check():
     """Liveness probe: verifies service runtime, database connection, and model integrity status."""
