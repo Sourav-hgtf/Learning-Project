@@ -85,17 +85,21 @@ def clean_and_impute_missing(df: pd.DataFrame) -> pd.DataFrame:
     critical_fields = {
         name for name, spec in RAW_USAGE_SCHEMA.items() if spec.required and not spec.nullable
     }
+    pii_and_id_fields = {"customer_id", "name", "phone", "email"}
 
     num_cols = df_clean.select_dtypes(include=["float64", "int64", "float32", "int32"]).columns
     for col in num_cols:
-        if col in critical_fields:
+        if col in critical_fields or col in pii_and_id_fields:
+            continue
+        spec = RAW_USAGE_SCHEMA.get(col)
+        if spec is not None and spec.dtype == "string":
             continue
         if col in df_clean.columns and df_clean[col].isnull().sum() > 0:
             df_clean[col] = df_clean[col].fillna(0.0)
 
     cat_cols = df_clean.select_dtypes(include=["object", "string"]).columns
     for col in cat_cols:
-        if col in critical_fields:
+        if col in critical_fields or col in pii_and_id_fields:
             continue
         if col in df_clean.columns and df_clean[col].isnull().sum() > 0:
             df_clean[col] = df_clean[col].fillna("Unknown")

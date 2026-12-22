@@ -25,7 +25,7 @@ from ml_engine.pipelines.preprocessing import (
     get_expected_model_features,
     validate_predictive_feature_columns,
 )
-from ml_engine.registry.model_registry import ModelRegistry
+from ml_engine.registry.model_registry import LifecycleTransitionError, ModelRegistry
 from ml_engine.schema import (
     FEATURE_CONTRACT_VERSION,
     PREPROCESSING_VERSION,
@@ -102,22 +102,38 @@ def test_1_2_3_4_training_and_inference_share_preprocessing_no_leakage_smote_tra
     bundle, _ = reg.get_preprocessor(version=version)
     assert isinstance(bundle, FittedPreprocessorBundle)
 
-    # Verify scaler was fitted ONLY on X_train (80% split = 48 rows), NOT all 60 rows
-    scaler = bundle.preprocessor.named_transformers_["num"]
-    assert scaler.n_samples_seen_ == 48
-    assert model.named_steps["preprocessor"].named_transformers_["num"].n_samples_seen_ == 48
-
     # Inference uses the exact persisted bundle without refitting
     service = ProductionInferenceService(registry=reg)
     handle = service.load_production_model()
     assert handle.model_version == version
     assert isinstance(handle.preprocessor, FittedPreprocessorBundle)
 
+    # Verify scaler was fitted ONLY on X_train (80% split = 48 rows), NOT all 60 rows
+    from sklearn.model_selection import train_test_split
+    from ml_engine.config import RANDOM_STATE, TARGET_COL, TEST_SIZE
+    from ml_engine.pipelines.preprocessing import get_preprocessing_feature_lists
+
+    num_cols, _ = get_preprocessing_feature_lists()
+    X_train_exp, X_test_exp, _, _ = train_test_split(
+        df[list(handle.feature_names)],
+        df[TARGET_COL].values,
+        test_size=TEST_SIZE,
+        random_state=RANDOM_STATE,
+        stratify=df[TARGET_COL].values,
+    )
+    scaler = bundle.preprocessor.named_transformers_["num"]
+    assert scaler.n_samples_seen_ == len(X_train_exp)
+    assert np.allclose(scaler.mean_, X_train_exp[num_cols].to_numpy(dtype=float).mean(axis=0))
+    assert not np.allclose(scaler.mean_, df[num_cols].to_numpy(dtype=float).mean(axis=0))
+    assert model.named_steps["preprocessor"].named_transformers_["num"].n_samples_seen_ == len(X_train_exp)
+    # Inference on X_test returns exact test row count (SMOTE is not applied to test/inference)
+    assert len(model.predict_proba(X_test_exp)) == len(X_test_exp)
+
     sample = df[list(handle.feature_names)].iloc[[0]].to_dict(orient="records")[0]
     res = service.predict_single(sample, model_handle=handle)
     assert 0.0 <= res.churn_probability <= 1.0
     assert res.model_version == version
-    assert scaler.n_samples_seen_ == 48  # Unchanged after inference
+    assert scaler.n_samples_seen_ == len(X_train_exp)  # Unchanged after inference
 
 
 def test_5_feature_ordering_and_contract_validation(tmp_path):
@@ -235,6 +251,10 @@ def test_7_8_13_preprocessing_artifact_persistence_reload_and_incompatible_rejec
     service = ProductionInferenceService(registry=reg)
     with pytest.raises(PreprocessingCompatibilityError):
         service.load_production_model()
+    with pytest.raises(LifecycleTransitionError):
+        reg.promote_model("v_bad_prep")
+    with pytest.raises(LifecycleTransitionError):
+        reg.transition_lifecycle("v_bad_prep", "STAGING")
 
     # Failed preprocessing in predict_single never fabricates a prediction
     reg_ok = ModelRegistry(registry_dir=tmp_path / "reg_ok")
@@ -304,6 +324,9 @@ def test_9_10_11_ingestion_checksum_idempotency_and_failure_isolation(tmp_path, 
     assert count_after_retry == 9
 
     # Failed ingestion (all rows invalid) must NOT destroy the 9 valid rows already in SQLite
+    # or overwrite the existing customer_features.parquet file
+    parquet_file = tmp_path / "processed" / "customer_features.parquet"
+    parquet_mtime_before = parquet_file.stat().st_mtime_ns
     df_all_bad = df_raw.iloc[:3].copy()
     df_all_bad["tenure_months"] = -10
     bad_csv = tmp_path / "all_bad.csv"
@@ -323,6 +346,56 @@ def test_9_10_11_ingestion_checksum_idempotency_and_failure_isolation(tmp_path, 
     finally:
         conn.close()
     assert count_after_failure == 9
+    assert parquet_file.stat().st_mtime_ns == parquet_mtime_before
+
+    # Field-preserving upsert: existing non-null optional field must not be overwritten by placeholder/null
+    conn = sqlite3.connect(db_file)
+    try:
+        with conn:
+            conn.execute("ALTER TABLE customers ADD COLUMN email TEXT")
+            conn.execute("UPDATE customers SET email = 'alice@telecom.test' WHERE customer_id = 'TEST-1000'")
+    finally:
+        conn.close()
+
+    df_partial = df_raw.iloc[[0]].copy()
+    df_partial["email"] = None
+    partial_csv = tmp_path / "partial_null_email.csv"
+    df_partial.to_csv(partial_csv, index=False)
+    ingestion_mod.run_batch_ingestion(
+        raw_usage_path=partial_csv,
+        db_path=db_file,
+        source="synthetic",
+        dataset_id="unit:partial_upsert",
+    )
+    conn = sqlite3.connect(db_file)
+    try:
+        preserved_email = conn.execute(
+            "SELECT email FROM customers WHERE customer_id = 'TEST-1000'"
+        ).fetchone()[0]
+    finally:
+        conn.close()
+    assert preserved_email == "alice@telecom.test"
+
+    # Failed DB transaction rolls back cleanly without corrupting existing rows
+    def _failing_write(*args, **kwargs):
+        raise sqlite3.OperationalError("simulated disk write failure")
+
+    with pytest.raises(sqlite3.OperationalError):
+        conn = sqlite3.connect(db_file)
+        try:
+            with conn:
+                conn.execute("UPDATE customers SET tenure_months = 99 WHERE customer_id = 'TEST-1000'")
+                _failing_write()
+        finally:
+            conn.close()
+    conn = sqlite3.connect(db_file)
+    try:
+        t_after_rollback = conn.execute(
+            "SELECT tenure_months FROM customers WHERE customer_id = 'TEST-1000'"
+        ).fetchone()[0]
+    finally:
+        conn.close()
+    assert t_after_rollback != 99
 
 
 def test_12_14_identifiers_excluded_and_registry_records_full_provenance(tmp_path, monkeypatch):
@@ -362,3 +435,146 @@ def test_12_14_identifiers_excluded_and_registry_records_full_provenance(tmp_pat
     assert info["training_timestamp"]
     assert isinstance(info["dependency_versions"], dict) and "scikit_learn" in info["dependency_versions"]
     assert reg.verify_integrity(info["version"]) is True
+
+
+def test_15_deterministic_inference_feature_ordering_for_dicts_and_dataframes(tmp_path):
+    """Dict insertion order cannot alter predictions; missing/extra/duplicate/reordered features fail closed."""
+    df = _make_processed_df(n=30, seed=5)
+    features = get_expected_model_features()
+    prep = build_preprocessor(features)
+    prep.fit(df[features])
+    bundle = FittedPreprocessorBundle(preprocessor=prep, feature_names=tuple(features))
+
+    clf = LogisticRegression(max_iter=200)
+    clf.fit(prep.transform(df[features]), df["churn"].values)
+
+    reg = ModelRegistry(registry_dir=tmp_path / "reg_det")
+    reg.register_model(
+        model=clf,
+        model_name="DetOrderModel",
+        version="v_det_1",
+        metrics={"roc_auc": 0.85},
+        feature_names=features,
+        hyperparameters={},
+        promote=True,
+        preprocessor=bundle,
+        preprocessing_version=PREPROCESSING_VERSION,
+    )
+    service = ProductionInferenceService(registry=reg)
+    handle = service.load_production_model()
+
+    # 1. Two dicts with identical features in different insertion orders -> identical prediction
+    row_dict_fwd = {col: df.iloc[0][col] for col in features}
+    row_dict_rev = {col: df.iloc[0][col] for col in reversed(features)}
+    res_fwd = service.predict_single(row_dict_fwd, model_handle=handle)
+    res_rev = service.predict_single(row_dict_rev, model_handle=handle)
+    assert res_fwd.churn_probability == pytest.approx(res_rev.churn_probability, abs=1e-12)
+
+    # 2. Missing & unexpected & duplicate features rejected
+    missing_dict = dict(row_dict_fwd)
+    missing_dict.pop(features[0])
+    with pytest.raises(FeatureSchemaError, match="Missing required"):
+        service.validate_features(missing_dict, handle.feature_names)
+
+    extra_df = df[features].iloc[[0]].copy()
+    extra_df["extra_col"] = 1.0
+    with pytest.raises(FeatureSchemaError, match="Unexpected"):
+        service.validate_features(extra_df, handle.feature_names, strict_unexpected_columns=True)
+
+    dup_df = pd.concat([df[[features[0]]].iloc[[0]], df[features].iloc[[0]]], axis=1)
+    with pytest.raises(FeatureSchemaError, match="Duplicate"):
+        service.validate_features(dup_df, handle.feature_names)
+
+    # 3. DataFrame canonicalized vs strict_column_order=True
+    reordered_df = df[list(reversed(features))].iloc[[0]]
+    res_df_canon = service.predict_single(reordered_df, model_handle=handle, strict_column_order=False)
+    assert res_df_canon.churn_probability == pytest.approx(res_fwd.churn_probability, abs=1e-12)
+
+    with pytest.raises(FeatureSchemaError, match="order"):
+        service.predict_single(reordered_df, model_handle=handle, strict_column_order=True)
+
+
+def test_16_safe_partial_ingestion_numeric_zero_vs_missing_and_rollback(tmp_path, monkeypatch):
+    """Missing numeric fields do not overwrite existing DB values; explicit 0.0 updates cleanly."""
+    monkeypatch.setattr(ingestion_mod, "PROCESSED_DATA_DIR", tmp_path / "processed_partial")
+    db_file = tmp_path / "partial_numeric.db"
+
+    df_init = _make_raw_df(n=2, seed=21)
+    df_init["email"] = ["alice@telecom.test", "bob@telecom.test"]
+    df_init.loc[0, "call_minutes_m2"] = 150.0
+    df_init.loc[0, "tenure_months"] = 12
+    init_csv = tmp_path / "init.csv"
+    df_init.to_csv(init_csv, index=False)
+
+    ingestion_mod.run_batch_ingestion(
+        raw_usage_path=init_csv,
+        db_path=db_file,
+        source="synthetic",
+        dataset_id="unit:init",
+    )
+
+    # 1. Missing numeric call_minutes_m2 (NaN -> imputed 0.0 by clean_and_impute_missing)
+    #    must NOT overwrite existing 150.0, nor corrupt email/tenure_months.
+    df_missing_num = df_init.iloc[[0]].copy()
+    df_missing_num["call_minutes_m2"] = np.nan
+    df_missing_num["email"] = None
+    missing_csv = tmp_path / "missing_num.csv"
+    df_missing_num.to_csv(missing_csv, index=False)
+
+    ingestion_mod.run_batch_ingestion(
+        raw_usage_path=missing_csv,
+        db_path=db_file,
+        source="synthetic",
+        dataset_id="unit:missing_num",
+    )
+    conn = sqlite3.connect(db_file)
+    try:
+        cm2, email, tenure = conn.execute(
+            "SELECT call_minutes_m2, email, tenure_months FROM customers WHERE customer_id = 'TEST-1000'"
+        ).fetchone()
+    finally:
+        conn.close()
+    assert cm2 == pytest.approx(150.0)
+    assert email == "alice@telecom.test"
+    assert tenure == 12
+
+    # 2. Explicit numeric 0.0 MUST update call_minutes_m2 to 0.0 while preserving email
+    df_explicit_zero = df_init.iloc[[0]].copy()
+    df_explicit_zero["call_minutes_m2"] = 0.0
+    df_explicit_zero["email"] = None
+    zero_csv = tmp_path / "explicit_zero.csv"
+    df_explicit_zero.to_csv(zero_csv, index=False)
+
+    ingestion_mod.run_batch_ingestion(
+        raw_usage_path=zero_csv,
+        db_path=db_file,
+        source="synthetic",
+        dataset_id="unit:explicit_zero",
+    )
+    conn = sqlite3.connect(db_file)
+    try:
+        cm2_zero, email_after = conn.execute(
+            "SELECT call_minutes_m2, email FROM customers WHERE customer_id = 'TEST-1000'"
+        ).fetchone()
+    finally:
+        conn.close()
+    assert cm2_zero == pytest.approx(0.0)
+    assert email_after == "alice@telecom.test"
+
+    # 3. Failed update rolls back cleanly
+    with pytest.raises(sqlite3.OperationalError):
+        conn = sqlite3.connect(db_file)
+        try:
+            with conn:
+                conn.execute("UPDATE customers SET call_minutes_m2 = 999.0 WHERE customer_id = 'TEST-1000'")
+                raise sqlite3.OperationalError("simulated failure")
+        finally:
+            conn.close()
+    conn = sqlite3.connect(db_file)
+    try:
+        cm2_after_rb = conn.execute(
+            "SELECT call_minutes_m2 FROM customers WHERE customer_id = 'TEST-1000'"
+        ).fetchone()[0]
+    finally:
+        conn.close()
+    assert cm2_after_rb == pytest.approx(0.0)

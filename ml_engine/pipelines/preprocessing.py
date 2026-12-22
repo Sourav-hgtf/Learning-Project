@@ -124,6 +124,10 @@ class FittedPreprocessorBundle:
         if not isinstance(df, pd.DataFrame) or df.empty:
             raise DataValidationError("Preprocessing input DataFrame is empty.")
 
+        if df.columns.duplicated().any():
+            dups = [str(c) for c in df.columns[df.columns.duplicated()].unique()]
+            raise DataValidationError(f"Duplicate columns in preprocessing input: {dups}")
+
         expected = list(self.feature_names)
         missing = [c for c in expected if c not in df.columns]
         if missing:

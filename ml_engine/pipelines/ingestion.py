@@ -62,14 +62,26 @@ def _deduplicate_by_customer_id(df: pd.DataFrame) -> tuple[pd.DataFrame, int]:
     return df.loc[~dup_mask].copy(), dup_count
 
 
+def _is_missing_or_placeholder(val: Any) -> bool:
+    if val is None:
+        return True
+    if isinstance(val, float) and pd.isna(val):
+        return True
+    if isinstance(val, str) and val.strip() in ("", "Unknown"):
+        return True
+    return False
+
+
 def _persist_ingested_customers(
     df_features: pd.DataFrame,
     db_path: Path | None,
     raw_call_logs_path: Path | None = None,
+    missing_fields_by_cid: dict[str, set[str]] | None = None,
 ) -> None:
-    """Persist validated customers non-destructively via idempotent upsert by customer_id."""
+    """Persist validated customers non-destructively via field-preserving idempotent upsert."""
     if df_features.empty:
         return
+    missing_map = missing_fields_by_cid or {}
 
     if db_path is not None and str(db_path).endswith(".db"):
         conn = sqlite3.connect(db_path)
@@ -82,14 +94,50 @@ def _persist_ingested_customers(
                 if not table_exists:
                     df_features.to_sql("customers", conn, if_exists="fail", index=False)
                 else:
-                    existing_cols = {
+                    existing_cols = [
                         row[1] for row in conn.execute("PRAGMA table_info(customers)").fetchall()
-                    }
-                    df_to_write = df_features[[c for c in df_features.columns if c in existing_cols]].copy()
+                    ]
+                    existing_col_set = set(existing_cols)
+                    df_to_write = df_features[[c for c in df_features.columns if c in existing_col_set]].copy()
                     cids = [str(cid) for cid in df_to_write["customer_id"].tolist()]
                     placeholders = ",".join("?" for _ in cids)
-                    conn.execute(f"DELETE FROM customers WHERE customer_id IN ({placeholders})", cids)
-                    df_to_write.to_sql("customers", conn, if_exists="append", index=False)
+                    existing_rows = conn.execute(
+                        f"SELECT {', '.join(existing_cols)} FROM customers WHERE customer_id IN ({placeholders})",
+                        cids,
+                    ).fetchall()
+                    existing_by_cid = {
+                        str(row[existing_cols.index("customer_id")]): dict(zip(existing_cols, row))
+                        for row in existing_rows
+                    }
+
+                    new_records: list[dict[str, Any]] = []
+                    for rec in df_to_write.to_dict(orient="records"):
+                        cid = str(rec["customer_id"])
+                        prev = existing_by_cid.get(cid)
+                        if prev is None:
+                            new_records.append(rec)
+                        else:
+                            update_cols = []
+                            update_vals = []
+                            row_missing = missing_map.get(cid, set())
+                            for col, val in rec.items():
+                                if col == "customer_id":
+                                    continue
+                                if col in row_missing and prev.get(col) is not None:
+                                    continue
+                                if _is_missing_or_placeholder(val) and not _is_missing_or_placeholder(prev.get(col)):
+                                    continue
+                                update_cols.append(f"{col} = ?")
+                                update_vals.append(None if pd.isna(val) else val)
+                            if update_cols:
+                                update_vals.append(cid)
+                                conn.execute(
+                                    f"UPDATE customers SET {', '.join(update_cols)} WHERE customer_id = ?",
+                                    update_vals,
+                                )
+
+                    if new_records:
+                        pd.DataFrame(new_records).to_sql("customers", conn, if_exists="append", index=False)
 
                 if raw_call_logs_path and raw_call_logs_path.exists():
                     df_logs = pd.read_csv(raw_call_logs_path)
@@ -116,9 +164,16 @@ def _persist_ingested_customers(
             cid = str(filtered.get("customer_id", ""))
             existing = existing_map.get(cid)
             if existing is not None:
+                row_missing = missing_map.get(cid, set())
                 for k, v in filtered.items():
-                    if k != "customer_id":
-                        setattr(existing, k, v)
+                    if k == "customer_id":
+                        continue
+                    prev_val = getattr(existing, k, None)
+                    if k in row_missing and prev_val is not None:
+                        continue
+                    if _is_missing_or_placeholder(v) and not _is_missing_or_placeholder(prev_val):
+                        continue
+                    setattr(existing, k, None if pd.isna(v) else v)
             else:
                 session.add(Customer(**filtered))
 
@@ -177,6 +232,13 @@ def _finalize_ingestion(
             f"Ingestion '{ingestion_run_id}' produced 0 valid records from '{resolved_dataset_id}'."
         )
 
+    missing_fields_by_cid: dict[str, set[str]] = {}
+    for _, row in df_dedup.iterrows():
+        cid = str(row["customer_id"]).strip()
+        row_missing = {col for col in df_dedup.columns if pd.isna(row[col])}
+        if row_missing:
+            missing_fields_by_cid[cid] = row_missing
+
     df_clean = clean_and_impute_missing(df_dedup)
     df_features = compute_derived_features(df_clean)
 
@@ -212,6 +274,7 @@ def _finalize_ingestion(
         df_features=df_features,
         db_path=db_path,
         raw_call_logs_path=raw_call_logs_path,
+        missing_fields_by_cid=missing_fields_by_cid,
     )
 
     overall_status = "PARTIAL_SUCCESS" if (invalid_count > 0 or dup_count > 0) else "SUCCESS"

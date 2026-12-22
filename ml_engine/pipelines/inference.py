@@ -216,6 +216,10 @@ class ProductionInferenceService:
         if df.empty:
             raise FeatureSchemaError("Input feature dataset is empty.")
 
+        if df.columns.duplicated().any():
+            dups = [str(c) for c in df.columns[df.columns.duplicated()].unique()]
+            raise FeatureSchemaError(f"Duplicate feature columns are not permitted: {dups}")
+
         expected = list(expected_features)
         if strict_unexpected_columns:
             unexpected_cols = [col for col in df.columns if col not in expected]
