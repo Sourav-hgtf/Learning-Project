@@ -5,6 +5,7 @@ import json
 from typing import Any, Optional
 import uuid
 
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from backend.app.db.models.scoring_run import CustomerPredictionSnapshot, ScoringRun
@@ -315,14 +316,20 @@ class ScoringRunRepository:
         customer_id: str,
     ) -> Optional[CustomerPredictionSnapshot]:
         """Retrieve the latest valid prediction snapshot from a completed scoring run."""
+        cid = (customer_id or "").strip().lower()
+        if not cid:
+            return None
         return (
             self.db.query(CustomerPredictionSnapshot)
             .join(ScoringRun, CustomerPredictionSnapshot.scoring_run_id == ScoringRun.id)
             .filter(
-                CustomerPredictionSnapshot.customer_id == customer_id,
+                func.lower(CustomerPredictionSnapshot.customer_id) == cid,
                 CustomerPredictionSnapshot.status == "SUCCEEDED",
                 ScoringRun.status.in_(COMPLETED_RUN_STATUSES),
             )
-            .order_by(CustomerPredictionSnapshot.prediction_timestamp.desc())
+            .order_by(
+                CustomerPredictionSnapshot.prediction_timestamp.desc(),
+                CustomerPredictionSnapshot.created_at.desc(),
+            )
             .first()
         )

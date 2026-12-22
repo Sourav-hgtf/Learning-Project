@@ -1,462 +1,381 @@
-"""Batch Data Ingestion Pipeline (TICKET-101, TICKET-102, TICKET-103, TASK-21).
+"""Batch Data Ingestion Pipeline (TICKET-101, TICKET-102, TICKET-103, TASK-21, TASK 6).
 
-Loads raw usage and call logs from source files (CSV/Parquet), runs schema validation
-and data quality checks, safely filters malformed rows, computes feature engineering
-transformations, and saves outputs to Parquet & SQLite/Postgres.
-
-TASK-21: Added ``source`` parameter to support multiple dataset sources:
-  - ``"synthetic"``  : Auto-generated synthetic telecom data (default, unchanged)
-  - ``"kaggle"``     : Cell2Cell Duke/Teradata Kaggle dataset
-  - ``"telco"``      : IBM Watson / blastchar Telco Customer Churn dataset
-                       (kaggle: blastchar/telco-customer-churn)
-
-All non-synthetic paths are adapted to the canonical schema before passing
-through the same DQ / feature-engineering / persistence steps.
+Loads raw usage and call logs from source files (CSV/Parquet), validates schema and data quality,
+deduplicates customer identifiers, computes validated derived features, records provenance/checksums,
+and performs non-destructive idempotent database upserts.
 """
 
 from datetime import datetime, timezone
 import json
+import logging
 from pathlib import Path
 import sqlite3
 from typing import Any
+import uuid
+
 import pandas as pd
 
-from ml_engine.config import DATABASE_DIR, PROCESSED_DATA_DIR, RAW_DATA_DIR
+from ml_engine.config import DATABASE_DIR, PROCESSED_DATA_DIR
 from ml_engine.pipelines.data_quality import clean_and_impute_missing, validate_and_filter_raw_data
-from ml_engine.pipelines.dataset_registry import DatasetRegistry
+from ml_engine.pipelines.dataset_registry import DatasetRegistry, compute_file_sha256
 from ml_engine.pipelines.feature_engineering import compute_derived_features
 from ml_engine.pipelines.kaggle_adapter import adapt_cell2cell_to_canonical, validate_cell2cell_schema
-from ml_engine.pipelines.telco_adapter import adapt_telco_to_canonical, validate_telco_schema
 from ml_engine.pipelines.synthetic_data_generator import save_synthetic_data
+from ml_engine.pipelines.telco_adapter import adapt_telco_to_canonical, validate_telco_schema
+from ml_engine.schema import (
+    FEATURE_CONTRACT_VERSION,
+    PREPROCESSING_VERSION,
+    SCHEMA_VERSION,
+    DataValidationError,
+)
+
+logger = logging.getLogger("telecom_churn.ingestion")
+
+
+def _extract_invalid_reasons(quality_report: dict[str, Any]) -> list[dict[str, Any]]:
+    """Build a PII-safe summary of column-level validation issues."""
+    reasons: list[dict[str, Any]] = []
+    col_results = quality_report.get("column_results") or []
+    items = col_results if isinstance(col_results, list) else [
+        {"column": k, **(v if isinstance(v, dict) else {})} for k, v in col_results.items()
+    ]
+    for col_res in items:
+        if isinstance(col_res, dict) and col_res.get("invalid_count", 0) > 0:
+            reasons.append(
+                {
+                    "column": col_res.get("column", "unknown"),
+                    "invalid_count": int(col_res["invalid_count"]),
+                    "issue": col_res.get("sample_error") or col_res.get("status") or "Validation constraint failed",
+                }
+            )
+    return reasons
+
+
+def _deduplicate_by_customer_id(df: pd.DataFrame) -> tuple[pd.DataFrame, int]:
+    """Remove duplicate customer_id rows within a batch, keeping the first occurrence."""
+    if "customer_id" not in df.columns or df.empty:
+        return df, 0
+    dup_mask = df["customer_id"].astype(str).str.strip().duplicated(keep="first")
+    dup_count = int(dup_mask.sum())
+    if dup_count == 0:
+        return df, 0
+    return df.loc[~dup_mask].copy(), dup_count
+
+
+def _persist_ingested_customers(
+    df_features: pd.DataFrame,
+    db_path: Path | None,
+    raw_call_logs_path: Path | None = None,
+) -> None:
+    """Persist validated customers non-destructively via idempotent upsert by customer_id."""
+    if df_features.empty:
+        return
+
+    if db_path is not None and str(db_path).endswith(".db"):
+        conn = sqlite3.connect(db_path)
+        try:
+            with conn:
+                cursor = conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name='customers'"
+                )
+                table_exists = cursor.fetchone() is not None
+                if not table_exists:
+                    df_features.to_sql("customers", conn, if_exists="fail", index=False)
+                else:
+                    existing_cols = {
+                        row[1] for row in conn.execute("PRAGMA table_info(customers)").fetchall()
+                    }
+                    df_to_write = df_features[[c for c in df_features.columns if c in existing_cols]].copy()
+                    cids = [str(cid) for cid in df_to_write["customer_id"].tolist()]
+                    placeholders = ",".join("?" for _ in cids)
+                    conn.execute(f"DELETE FROM customers WHERE customer_id IN ({placeholders})", cids)
+                    df_to_write.to_sql("customers", conn, if_exists="append", index=False)
+
+                if raw_call_logs_path and raw_call_logs_path.exists():
+                    df_logs = pd.read_csv(raw_call_logs_path)
+                    df_logs.to_sql("call_logs", conn, if_exists="replace", index=False)
+        finally:
+            conn.close()
+        return
+
+    from backend.app.db.models.customer import CallLog, Customer
+    from backend.app.db.session import SessionLocal
+
+    session = SessionLocal()
+    try:
+        valid_cols = {c.name for c in Customer.__table__.columns}
+        records = df_features.to_dict(orient="records")
+        incoming_cids = [str(r["customer_id"]) for r in records if r.get("customer_id") is not None]
+        existing_map: dict[str, Customer] = {}
+        if incoming_cids:
+            existing_rows = session.query(Customer).filter(Customer.customer_id.in_(incoming_cids)).all()
+            existing_map = {str(row.customer_id): row for row in existing_rows}
+
+        for r in records:
+            filtered = {k: v for k, v in r.items() if k in valid_cols}
+            cid = str(filtered.get("customer_id", ""))
+            existing = existing_map.get(cid)
+            if existing is not None:
+                for k, v in filtered.items():
+                    if k != "customer_id":
+                        setattr(existing, k, v)
+            else:
+                session.add(Customer(**filtered))
+
+        if raw_call_logs_path and raw_call_logs_path.exists():
+            df_logs = pd.read_csv(raw_call_logs_path)
+            session.query(CallLog).delete()
+            for lr in df_logs.to_dict(orient="records"):
+                session.add(CallLog(**lr))
+
+        session.commit()
+    except Exception:
+        session.rollback()
+        raise
+    finally:
+        session.close()
+
+
+def _finalize_ingestion(
+    *,
+    ingestion_run_id: str,
+    source: str,
+    raw_path: Path,
+    df_canonical: pd.DataFrame,
+    total_raw_rows: int,
+    db_path: Path | None,
+    schedule_type: str,
+    dataset_id: str | None = None,
+    parquet_copy_name: str | None = None,
+    raw_call_logs_path: Path | None = None,
+    registry_notes: str = "",
+) -> dict[str, Any]:
+    """Shared validated ingestion pipeline: DQ -> deduplication -> FE -> atomic parquet/DB upsert."""
+    resolved_dataset_id = dataset_id or f"{source}:{raw_path.stem}"
+    source_checksum = compute_file_sha256(raw_path)
+    dataset_version = f"sha256:{source_checksum[:12]}" if source_checksum else "untracked"
+
+    df_valid, quality_report = validate_and_filter_raw_data(
+        df_canonical,
+        dataset_id=resolved_dataset_id,
+    )
+    df_dedup, dup_count = _deduplicate_by_customer_id(df_valid)
+    invalid_count = int(quality_report.get("malformed_rows_filtered", 0))
+    invalid_reasons = _extract_invalid_reasons(quality_report)
+
+    if df_dedup.empty:
+        logger.error(
+            "ingestion_failed_no_valid_records",
+            extra={
+                "ingestion_run_id": ingestion_run_id,
+                "dataset_id": resolved_dataset_id,
+                "rows_received": total_raw_rows,
+                "invalid_records": invalid_count,
+            },
+        )
+        raise DataValidationError(
+            f"Ingestion '{ingestion_run_id}' produced 0 valid records from '{resolved_dataset_id}'."
+        )
+
+    df_clean = clean_and_impute_missing(df_dedup)
+    df_features = compute_derived_features(df_clean)
+
+    PROCESSED_DATA_DIR.mkdir(parents=True, exist_ok=True)
+    extra_parquet_path: Path | None = None
+    if parquet_copy_name:
+        extra_parquet_path = PROCESSED_DATA_DIR / parquet_copy_name
+        df_features.to_parquet(extra_parquet_path, index=False)
+
+    processed_parquet_path = PROCESSED_DATA_DIR / "customer_features.parquet"
+    df_features.to_parquet(processed_parquet_path, index=False)
+
+    dq_report_path = PROCESSED_DATA_DIR / "dq_report.json"
+    with open(dq_report_path, "w", encoding="utf-8") as f:
+        json.dump(quality_report, f, indent=2)
+
+    try:
+        registry = DatasetRegistry()
+        registry.register_dataset(
+            name=f"{source}_{raw_path.stem}",
+            path=raw_path,
+            source=source,
+            row_count=len(df_features),
+            notes=registry_notes or f"Ingested {source} dataset ({dataset_version})",
+        )
+    except Exception as exc:
+        logger.warning(
+            "dataset_registry_write_failed",
+            extra={"ingestion_run_id": ingestion_run_id, "error_type": type(exc).__name__},
+        )
+
+    _persist_ingested_customers(
+        df_features=df_features,
+        db_path=db_path,
+        raw_call_logs_path=raw_call_logs_path,
+    )
+
+    overall_status = "PARTIAL_SUCCESS" if (invalid_count > 0 or dup_count > 0) else "SUCCESS"
+    summary: dict[str, Any] = {
+        "status": overall_status,
+        "ingestion_run_id": ingestion_run_id,
+        "source": source,
+        "dataset_id": resolved_dataset_id,
+        "dataset_version": dataset_version,
+        "source_checksum": source_checksum,
+        "schema_version": SCHEMA_VERSION,
+        "feature_contract_version": FEATURE_CONTRACT_VERSION,
+        "preprocessing_version": PREPROCESSING_VERSION,
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "schedule_type": schedule_type,
+        "rows_received": int(total_raw_rows),
+        "rows_valid": len(df_dedup),
+        "rows_ingested": len(df_features),
+        "duplicate_records": dup_count,
+        "invalid_records": invalid_count,
+        "malformed_rows_filtered": invalid_count,
+        "invalid_reasons": invalid_reasons,
+        "parquet_output": str(processed_parquet_path),
+        "database_output": str(db_path),
+        "dq_report_path": str(dq_report_path),
+        "quality_status": quality_report["status"],
+        "raw_source_file": str(raw_path),
+    }
+    if extra_parquet_path is not None:
+        summary[f"{source}_parquet_output"] = str(extra_parquet_path)
+
+    logger.info(
+        "ingestion_completed",
+        extra={
+            "ingestion_run_id": ingestion_run_id,
+            "dataset_id": resolved_dataset_id,
+            "status": overall_status,
+            "rows_received": int(total_raw_rows),
+            "rows_ingested": len(df_features),
+            "duplicate_records": dup_count,
+            "invalid_records": invalid_count,
+        },
+    )
+    return summary
 
 
 def run_batch_ingestion(
     raw_usage_path: Path | None = None,
     raw_call_logs_path: Path | None = None,
-    db_path: Path = DATABASE_DIR / "telecom_churn.db",
+    db_path: Path | None = DATABASE_DIR / "telecom_churn.db",
     schedule_type: str = "on_demand",
-    # ── TASK-21 ──────────────────────────────────────────────────────────────
     source: str = "synthetic",
     raw_kaggle_path: Path | None = None,
     raw_telco_path: Path | None = None,
+    dataset_id: str | None = None,
 ) -> dict[str, Any]:
-    """Execute batch ingestion pipeline (TICKET-101, TASK-21).
+    """Execute batch ingestion pipeline with validation, checksums, and idempotent upsert."""
+    ingestion_run_id = f"ing-{uuid.uuid4().hex[:12]}"
+    logger.info(
+        "ingestion_started",
+        extra={"ingestion_run_id": ingestion_run_id, "source": source, "schedule_type": schedule_type},
+    )
 
-    Args:
-        raw_usage_path: Path to the raw synthetic usage CSV/Parquet.  If None
-            and ``source="synthetic"``, synthetic data is auto-generated.
-        raw_call_logs_path: Path to the raw synthetic call-logs CSV.
-        db_path: Target database path (SQLite for tests; None = PostgreSQL prod).
-        schedule_type: Label for audit/logging (``"on_demand"`` | ``"scheduled"``).
-        source: Data source tag:
-            ``"synthetic"`` (default) | ``"kaggle"`` | ``"telco"``.
-        raw_kaggle_path: Path to the Cell2Cell Kaggle CSV.  Required when
-            ``source="kaggle"``.  The file is **never overwritten**.
-        raw_telco_path: Path to the IBM Telco CSV.  Required when
-            ``source="telco"``.  Defaults to
-            ``data/raw/WA_Fn-UseC_-Telco-Customer-Churn.csv``.
-
-    Returns:
-        Run-summary dictionary with row counts, output paths, and quality status.
-    """
-
-    # ── TASK-21: Kaggle ingestion path ─────────────────────────────────────
     if source == "kaggle":
         return _run_kaggle_ingestion(
             raw_kaggle_path=raw_kaggle_path,
             db_path=db_path,
             schedule_type=schedule_type,
+            ingestion_run_id=ingestion_run_id,
+            dataset_id=dataset_id,
         )
 
-    # ── TASK-21: IBM Telco ingestion path ───────────────────────────────────
     if source == "telco":
         return _run_telco_ingestion(
             raw_telco_path=raw_telco_path,
             db_path=db_path,
             schedule_type=schedule_type,
+            ingestion_run_id=ingestion_run_id,
+            dataset_id=dataset_id,
         )
 
-    # ── Original synthetic ingestion path (completely unchanged) ───────────
     if raw_usage_path is None or not raw_usage_path.exists():
-        print("Raw dataset not found. Generating synthetic telecom dataset...")
         raw_usage_path, raw_call_logs_path = save_synthetic_data()
 
-    print(f"Ingesting raw usage data from: {raw_usage_path}")
-    if str(raw_usage_path).endswith(".parquet"):
-        df_usage = pd.read_parquet(raw_usage_path)
-    else:
-        df_usage = pd.read_csv(raw_usage_path)
-
-    # 1. Data Quality Checks & Malformed Row Filtering (TICKET-103)
-    df_valid, quality_report = validate_and_filter_raw_data(df_usage)
-    print(
-        f"Data Quality Check: {quality_report['status']} | "
-        f"Valid rows: {quality_report['valid_rows_passed']} | "
-        f"Malformed filtered: {quality_report['malformed_rows_filtered']}"
+    raw_usage_path = Path(raw_usage_path)
+    df_usage = pd.read_parquet(raw_usage_path) if str(raw_usage_path).endswith(".parquet") else pd.read_csv(raw_usage_path)
+    return _finalize_ingestion(
+        ingestion_run_id=ingestion_run_id,
+        source="synthetic",
+        raw_path=raw_usage_path,
+        df_canonical=df_usage,
+        total_raw_rows=len(df_usage),
+        db_path=db_path,
+        schedule_type=schedule_type,
+        dataset_id=dataset_id,
+        raw_call_logs_path=raw_call_logs_path,
+        registry_notes="Synthetic telecom dataset",
     )
-
-    # 2. Cleaning & Missing Value Imputation
-    df_clean = clean_and_impute_missing(df_valid)
-
-    # 3. Feature Engineering (TICKET-102)
-    df_features = compute_derived_features(df_clean)
-
-    # 4. Save Processed Feature Set to Parquet Store (Technical Architecture 3.1)
-    PROCESSED_DATA_DIR.mkdir(parents=True, exist_ok=True)
-    processed_parquet_path = PROCESSED_DATA_DIR / "customer_features.parquet"
-    df_features.to_parquet(processed_parquet_path, index=False)
-
-    # Save Data Quality Report
-    dq_report_path = PROCESSED_DATA_DIR / "dq_report.json"
-    with open(dq_report_path, "w") as f:
-        json.dump(quality_report, f, indent=2)
-
-    # 5. Register synthetic dataset in registry
-    try:
-        registry = DatasetRegistry()
-        registry.register_dataset(
-            name="synthetic_latest",
-            path=raw_usage_path,
-            source="synthetic",
-            row_count=len(df_features),
-            notes="Auto-generated synthetic telecom dataset",
-        )
-    except Exception as exc:
-        print(f"[DatasetRegistry] Warning: Could not register synthetic dataset: {exc}")
-
-    # 6. Ingest into Database (SQLite for isolated unit tests, PostgreSQL for production)
-    if db_path is not None and str(db_path).endswith(".db"):
-        conn = sqlite3.connect(db_path)
-        df_features.to_sql("customers", conn, if_exists="replace", index=False)
-        if raw_call_logs_path and raw_call_logs_path.exists():
-            df_logs = pd.read_csv(raw_call_logs_path)
-            df_logs.to_sql("call_logs", conn, if_exists="replace", index=False)
-        conn.close()
-    else:
-        from backend.app.db.session import SessionLocal
-        from backend.app.db.models.customer import Customer, CallLog
-
-        session = SessionLocal()
-        try:
-            session.query(Customer).delete()
-            cust_records = df_features.to_dict(orient="records")
-            for r in cust_records:
-                session.add(Customer(**r))
-
-            if raw_call_logs_path and raw_call_logs_path.exists():
-                df_logs = pd.read_csv(raw_call_logs_path)
-                session.query(CallLog).delete()
-                log_records = df_logs.to_dict(orient="records")
-                for lr in log_records:
-                    session.add(CallLog(**lr))
-            session.commit()
-        except Exception as e:
-            session.rollback()
-            print(f"Error persisting ingested data to PostgreSQL: {e}")
-        finally:
-            session.close()
-
-    summary = {
-        "status": "SUCCESS",
-        "source": "synthetic",
-        "timestamp": datetime.now(timezone.utc).isoformat(),
-        "schedule_type": schedule_type,
-        "rows_received": quality_report["total_rows_received"],
-        "rows_ingested": len(df_features),
-        "malformed_rows_filtered": quality_report["malformed_rows_filtered"],
-        "parquet_output": str(processed_parquet_path),
-        "database_output": str(db_path),
-        "dq_report_path": str(dq_report_path),
-        "quality_status": quality_report["status"],
-    }
-    print(f"Batch ingestion completed successfully: {summary}")
-    return summary
 
 
 def _run_kaggle_ingestion(
     raw_kaggle_path: Path | None,
-    db_path: Path,
+    db_path: Path | None,
     schedule_type: str,
+    ingestion_run_id: str | None = None,
+    dataset_id: str | None = None,
 ) -> dict[str, Any]:
-    """TASK-21: Ingest the Cell2Cell Kaggle CSV through the canonical pipeline.
-
-    The raw Kaggle CSV is **never modified**.  Processing steps:
-    1. Schema validation (confirm Cell2Cell-family dataset)
-    2. Adapter: Cell2Cell → canonical schema
-    3. Standard DQ checks & malformed-row filtering
-    4. Missing-value imputation
-    5. Derived feature engineering
-    6. Save to ``data/processed/kaggle_features.parquet`` (dataset-specific)
-    7. Also save to ``data/processed/customer_features.parquet`` (training default)
-    8. Register dataset with SHA-256 in ``data/raw/dataset_registry.json``
-    9. Persist customers to database (SQLite for tests, PostgreSQL for prod)
-
-    Args:
-        raw_kaggle_path: Path to the Cell2Cell Kaggle CSV (required).
-        db_path: Database target path.
-        schedule_type: Audit label.
-
-    Returns:
-        Ingestion summary dictionary.
-
-    Raises:
-        ValueError: If ``raw_kaggle_path`` is None or does not exist.
-        DataValidationError: If the CSV does not pass Cell2Cell schema checks.
-    """
     if raw_kaggle_path is None:
-        raise ValueError(
-            "raw_kaggle_path is required when source='kaggle'. "
-            "Download Cell2Cell CSV to data/raw/ and provide its path."
-        )
-
+        raise ValueError("raw_kaggle_path is required when source='kaggle'.")
     raw_kaggle_path = Path(raw_kaggle_path)
     if not raw_kaggle_path.exists():
-        raise ValueError(
-            f"Kaggle CSV not found at '{raw_kaggle_path}'. "
-            "Place the Cell2Cell dataset CSV in data/raw/ and provide its path."
-        )
+        raise ValueError(f"Kaggle CSV not found at '{raw_kaggle_path}'.")
 
-    print(f"[Kaggle Ingestion] Loading Cell2Cell dataset from: {raw_kaggle_path}")
     df_raw = pd.read_csv(raw_kaggle_path, low_memory=False)
-    total_raw_rows = len(df_raw)
-    print(f"[Kaggle Ingestion] Loaded {total_raw_rows:,} rows, {len(df_raw.columns)} columns")
-
-    # 1. Cell2Cell schema validation
     is_valid, missing_cols = validate_cell2cell_schema(df_raw)
     if not is_valid:
-        from ml_engine.pipelines.data_quality import DataValidationError
-        raise DataValidationError(
-            f"Cell2Cell schema validation failed. "
-            f"Missing critical columns: {missing_cols}. "
-            f"Found columns: {list(df_raw.columns[:10])}..."
-        )
-    print(f"[Kaggle Ingestion] Schema validation PASSED (missing optional cols: {missing_cols})")
+        raise DataValidationError(f"Cell2Cell schema validation failed. Missing critical columns: {missing_cols}.")
 
-    # 2. Adapt Cell2Cell → canonical schema
     df_canonical = adapt_cell2cell_to_canonical(df_raw)
-    print(f"[Kaggle Ingestion] Adapted to canonical schema: {list(df_canonical.columns)}")
-
-    # 3. Standard DQ checks (same function used for synthetic data)
-    df_valid, quality_report = validate_and_filter_raw_data(df_canonical)
-    print(
-        f"[Kaggle Ingestion] DQ Check: {quality_report['status']} | "
-        f"Valid: {quality_report['valid_rows_passed']} | "
-        f"Filtered: {quality_report['malformed_rows_filtered']}"
+    return _finalize_ingestion(
+        ingestion_run_id=ingestion_run_id or f"ing-{uuid.uuid4().hex[:12]}",
+        source="kaggle",
+        raw_path=raw_kaggle_path,
+        df_canonical=df_canonical,
+        total_raw_rows=len(df_raw),
+        db_path=db_path,
+        schedule_type=schedule_type,
+        dataset_id=dataset_id,
+        parquet_copy_name="kaggle_features.parquet",
+        registry_notes=f"Cell2Cell Kaggle dataset. Raw file: {raw_kaggle_path.name}",
     )
-
-    # 4. Imputation
-    df_clean = clean_and_impute_missing(df_valid)
-
-    # 5. Feature engineering (derived features)
-    df_features = compute_derived_features(df_clean)
-
-    # 6. Save dataset-specific parquet (immutable snapshot of this ingestion)
-    PROCESSED_DATA_DIR.mkdir(parents=True, exist_ok=True)
-    kaggle_parquet_path = PROCESSED_DATA_DIR / "kaggle_features.parquet"
-    df_features.to_parquet(kaggle_parquet_path, index=False)
-    print(f"[Kaggle Ingestion] Saved Kaggle features to: {kaggle_parquet_path}")
-
-    # 7. Also save to standard training path so training.py picks it up by default
-    processed_parquet_path = PROCESSED_DATA_DIR / "customer_features.parquet"
-    df_features.to_parquet(processed_parquet_path, index=False)
-
-    # Save DQ report
-    dq_report_path = PROCESSED_DATA_DIR / "dq_report.json"
-    with open(dq_report_path, "w") as f:
-        json.dump(quality_report, f, indent=2)
-
-    # 8. Register in dataset registry with SHA-256
-    try:
-        registry = DatasetRegistry()
-        registry.register_dataset(
-            name=f"cell2cell_{raw_kaggle_path.stem}",
-            path=raw_kaggle_path,
-            source="kaggle",
-            row_count=len(df_features),
-            notes=f"Cell2Cell Kaggle dataset. Raw file: {raw_kaggle_path.name}",
-        )
-    except Exception as exc:
-        print(f"[DatasetRegistry] Warning: Could not register Kaggle dataset: {exc}")
-
-    # 9. Persist to database
-    if db_path is not None and str(db_path).endswith(".db"):
-        conn = sqlite3.connect(db_path)
-        df_features.to_sql("customers", conn, if_exists="replace", index=False)
-        conn.close()
-    else:
-        from backend.app.db.session import SessionLocal
-        from backend.app.db.models.customer import Customer
-
-        session = SessionLocal()
-        try:
-            session.query(Customer).delete()
-            cust_records = df_features.to_dict(orient="records")
-            for r in cust_records:
-                # Only pass columns that match the Customer model
-                valid_cols = {c.name for c in Customer.__table__.columns}
-                filtered = {k: v for k, v in r.items() if k in valid_cols}
-                session.add(Customer(**filtered))
-            session.commit()
-            print(f"[Kaggle Ingestion] Persisted {len(cust_records):,} customers to PostgreSQL")
-        except Exception as e:
-            session.rollback()
-            print(f"[Kaggle Ingestion] Error persisting to PostgreSQL: {e}")
-        finally:
-            session.close()
-
-    summary = {
-        "status": "SUCCESS",
-        "source": "kaggle",
-        "timestamp": datetime.now(timezone.utc).isoformat(),
-        "schedule_type": schedule_type,
-        "rows_received": total_raw_rows,
-        "rows_ingested": len(df_features),
-        "malformed_rows_filtered": quality_report["malformed_rows_filtered"],
-        "kaggle_parquet_output": str(kaggle_parquet_path),
-        "parquet_output": str(processed_parquet_path),
-        "database_output": str(db_path),
-        "dq_report_path": str(dq_report_path),
-        "quality_status": quality_report["status"],
-        "raw_source_file": str(raw_kaggle_path),
-    }
-    print(f"[Kaggle Ingestion] Completed: {summary}")
-    return summary
 
 
 def _run_telco_ingestion(
     raw_telco_path: Path | None,
-    db_path: Path,
+    db_path: Path | None,
     schedule_type: str,
+    ingestion_run_id: str | None = None,
+    dataset_id: str | None = None,
 ) -> dict[str, Any]:
-    """TASK-21: Ingest the IBM Telco Customer Churn CSV through the canonical pipeline.
-
-    The raw CSV is **never modified**.  Processing steps:
-    1. Schema validation (confirm IBM Telco dataset)
-    2. Adapter: Telco → canonical schema
-    3. Standard DQ checks & malformed-row filtering
-    4. Missing-value imputation
-    5. Derived feature engineering
-    6. Save to ``data/processed/telco_features.parquet`` (dataset-specific)
-    7. Also save to ``data/processed/customer_features.parquet`` (training default)
-    8. Register dataset with SHA-256 in ``data/raw/dataset_registry.json``
-    9. Persist customers to database (SQLite for tests, PostgreSQL for prod)
-    """
-    # Default path for the blastchar/telco-customer-churn download
     if raw_telco_path is None:
-        raw_telco_path = RAW_DATA_DIR / "WA_Fn-UseC_-Telco-Customer-Churn.csv"
-
+        raise ValueError("raw_telco_path is required when source='telco'.")
     raw_telco_path = Path(raw_telco_path)
     if not raw_telco_path.exists():
-        raise ValueError(
-            f"Telco CSV not found at '{raw_telco_path}'. "
-            "Run: kaggle datasets download blastchar/telco-customer-churn "
-            "--path data/raw/ --unzip"
-        )
+        raise ValueError(f"Telco CSV not found at '{raw_telco_path}'.")
 
-    print(f"[Telco Ingestion] Loading IBM Telco dataset from: {raw_telco_path}")
     df_raw = pd.read_csv(raw_telco_path, low_memory=False)
-    total_raw_rows = len(df_raw)
-    print(f"[Telco Ingestion] Loaded {total_raw_rows:,} rows, {len(df_raw.columns)} columns")
-
-    # 1. IBM Telco schema validation
     is_valid, missing_cols = validate_telco_schema(df_raw)
     if not is_valid:
-        from ml_engine.pipelines.data_quality import DataValidationError
-        raise DataValidationError(
-            f"IBM Telco schema validation failed. "
-            f"Missing critical columns: {missing_cols}. "
-            f"Found columns: {list(df_raw.columns[:10])}..."
-        )
-    print(f"[Telco Ingestion] Schema validation PASSED")
+        raise DataValidationError(f"Telco schema validation failed. Missing critical columns: {missing_cols}.")
 
-    # 2. Adapt Telco → canonical schema
     df_canonical = adapt_telco_to_canonical(df_raw)
-    print(f"[Telco Ingestion] Adapted to canonical schema: {len(df_canonical.columns)} columns")
-
-    # 3. Standard DQ checks
-    df_valid, quality_report = validate_and_filter_raw_data(df_canonical)
-    print(
-        f"[Telco Ingestion] DQ Check: {quality_report['status']} | "
-        f"Valid: {quality_report['valid_rows_passed']} | "
-        f"Filtered: {quality_report['malformed_rows_filtered']}"
+    return _finalize_ingestion(
+        ingestion_run_id=ingestion_run_id or f"ing-{uuid.uuid4().hex[:12]}",
+        source="telco",
+        raw_path=raw_telco_path,
+        df_canonical=df_canonical,
+        total_raw_rows=len(df_raw),
+        db_path=db_path,
+        schedule_type=schedule_type,
+        dataset_id=dataset_id,
+        parquet_copy_name="telco_features.parquet",
+        registry_notes=f"IBM Telco Customer Churn. Raw file: {raw_telco_path.name}",
     )
-
-    # 4. Imputation
-    df_clean = clean_and_impute_missing(df_valid)
-
-    # 5. Feature engineering (derived features)
-    df_features = compute_derived_features(df_clean)
-
-    # 6. Save dataset-specific parquet
-    PROCESSED_DATA_DIR.mkdir(parents=True, exist_ok=True)
-    telco_parquet_path = PROCESSED_DATA_DIR / "telco_features.parquet"
-    df_features.to_parquet(telco_parquet_path, index=False)
-    print(f"[Telco Ingestion] Saved Telco features to: {telco_parquet_path}")
-
-    # 7. Also save to standard training path
-    processed_parquet_path = PROCESSED_DATA_DIR / "customer_features.parquet"
-    df_features.to_parquet(processed_parquet_path, index=False)
-
-    # Save DQ report
-    dq_report_path = PROCESSED_DATA_DIR / "dq_report.json"
-    with open(dq_report_path, "w") as f:
-        json.dump(quality_report, f, indent=2)
-
-    # 8. Register in dataset registry with SHA-256
-    try:
-        registry = DatasetRegistry()
-        registry.register_dataset(
-            name=f"telco_{raw_telco_path.stem}",
-            path=raw_telco_path,
-            source="telco",
-            row_count=len(df_features),
-            notes=f"IBM Telco Customer Churn (blastchar). Raw file: {raw_telco_path.name}",
-        )
-    except Exception as exc:
-        print(f"[DatasetRegistry] Warning: Could not register Telco dataset: {exc}")
-
-    # 9. Persist to database
-    if db_path is not None and str(db_path).endswith(".db"):
-        conn = sqlite3.connect(db_path)
-        df_features.to_sql("customers", conn, if_exists="replace", index=False)
-        conn.close()
-    else:
-        from backend.app.db.session import SessionLocal
-        from backend.app.db.models.customer import Customer
-
-        session = SessionLocal()
-        try:
-            session.query(Customer).delete()
-            cust_records = df_features.to_dict(orient="records")
-            for r in cust_records:
-                valid_cols = {c.name for c in Customer.__table__.columns}
-                filtered = {k: v for k, v in r.items() if k in valid_cols}
-                session.add(Customer(**filtered))
-            session.commit()
-            print(f"[Telco Ingestion] Persisted {len(cust_records):,} customers to PostgreSQL")
-        except Exception as e:
-            session.rollback()
-            print(f"[Telco Ingestion] Error persisting to PostgreSQL: {e}")
-        finally:
-            session.close()
-
-    summary = {
-        "status": "SUCCESS",
-        "source": "telco",
-        "timestamp": datetime.now(timezone.utc).isoformat(),
-        "schedule_type": schedule_type,
-        "rows_received": total_raw_rows,
-        "rows_ingested": len(df_features),
-        "malformed_rows_filtered": quality_report["malformed_rows_filtered"],
-        "telco_parquet_output": str(telco_parquet_path),
-        "parquet_output": str(processed_parquet_path),
-        "database_output": str(db_path),
-        "dq_report_path": str(dq_report_path),
-        "quality_status": quality_report["status"],
-        "raw_source_file": str(raw_telco_path),
-    }
-    print(f"[Telco Ingestion] Completed: {summary}")
-    return summary
 
 
 if __name__ == "__main__":

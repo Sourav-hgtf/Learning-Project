@@ -59,6 +59,8 @@ class PredictResponse(BaseModel):
     decision_reason: str = ""
     model_name: str
     model_version: str
+    scoring_run_id: str | None = None
+    prediction_source: str = "STORED_SNAPSHOT"
     prediction_timestamp: str
     top_features: list[FeatureAttributionItem] = Field(default_factory=list)
     recommended_action: str = ""

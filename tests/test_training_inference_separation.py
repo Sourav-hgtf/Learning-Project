@@ -134,12 +134,13 @@ def test_2_missing_production_model_returns_controlled_error(tmp_path, monkeypat
     mock_row.contract_type = "Month-to-Month"
     mock_row.payment_method = "UPI"
     mock_db.query.return_value.filter.return_value.first.return_value = mock_row
+    mock_db.query.return_value.join.return_value.filter.return_value.order_by.return_value.first.return_value = None
 
     from backend.app.api.v1 import scoring as scoring_api
 
     with pytest.raises(Exception) as exc_info:
         scoring_api._compute_customer_prediction("CUST-999", db=mock_db)
-    assert getattr(exc_info.value, "status_code", None) == 503
+    assert getattr(exc_info.value, "status_code", None) == 404
 
 
 def test_3_corrupted_model_artifacts_are_rejected(tmp_path):

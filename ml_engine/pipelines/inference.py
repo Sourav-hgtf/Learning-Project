@@ -10,11 +10,13 @@ Responsibilities:
 """
 
 from dataclasses import dataclass, field
+import logging
 from typing import Any
 
 import numpy as np
 import pandas as pd
 
+from ml_engine.pipelines.preprocessing import FittedPreprocessorBundle
 from ml_engine.registry.model_registry import (
     ModelNotFoundError,
     ModelRegistry,
@@ -24,8 +26,12 @@ from ml_engine.schema import (
     CATEGORICAL_FEATURE_SET,
     NUMERIC_FEATURE_SET,
     PROCESSED_FEATURE_SCHEMA,
+    DataValidationError,
+    check_preprocessing_compatibility,
     check_schema_compatibility,
 )
+
+logger = logging.getLogger("telecom_churn.inference")
 
 
 class InferenceServiceError(Exception):
@@ -44,6 +50,10 @@ class FeatureSchemaError(InferenceServiceError):
     """Raised when input features violate the model's expected schema or types."""
 
 
+class PreprocessingCompatibilityError(FeatureSchemaError):
+    """Raised when a model's preprocessing artifact or version is incompatible."""
+
+
 class PredictionExecutionError(InferenceServiceError):
     """Raised when model inference fails during predict_proba execution."""
 
@@ -58,6 +68,7 @@ class LoadedModelHandle:
     lifecycle_stage: str
     feature_names: tuple[str, ...]
     metadata: dict[str, Any]
+    preprocessor: Any | None = None
 
 
 @dataclass
@@ -127,20 +138,50 @@ class ProductionInferenceService:
             schema_version=model_info.get("schema_version"),
             feature_contract_version=model_info.get("feature_contract_version"),
             expected_features=feature_names,
+            allow_legacy_unversioned=False,
         )
         if not is_compat:
+            logger.warning(
+                "inference_schema_incompatible",
+                extra={"model_version": resolved_version},
+            )
             raise FeatureSchemaError(
                 f"Model '{resolved_version}' schema/feature contract is incompatible: {compat_msg}"
             )
 
+        if "preprocessing_version" in model_info or model_info.get("preprocessor_path"):
+            prep_ok, prep_msg = check_preprocessing_compatibility(
+                model_info.get("preprocessing_version"),
+                allow_legacy_unversioned=False,
+            )
+            if not prep_ok:
+                logger.warning(
+                    "inference_preprocessing_incompatible",
+                    extra={"model_version": resolved_version},
+                )
+                raise PreprocessingCompatibilityError(
+                    f"Model '{resolved_version}' preprocessing version is incompatible: {prep_msg}"
+                )
+
         try:
             model, _ = registry.get_model(version=resolved_version)
+            preprocessor, _ = registry.get_preprocessor(version=resolved_version)
         except (FileNotFoundError, RegistryCorruptedError) as exc:
             raise ModelIntegrityError(f"Unable to load verified model artifact '{resolved_version}'.") from exc
         except Exception as exc:
             raise PredictionExecutionError(
                 f"Failed to deserialize production model '{resolved_version}'."
             ) from exc
+
+        if isinstance(preprocessor, FittedPreprocessorBundle):
+            try:
+                preprocessor.validate_compatibility(allow_legacy_unversioned=False)
+            except DataValidationError as exc:
+                raise PreprocessingCompatibilityError(str(exc)) from exc
+            if tuple(preprocessor.feature_names) != tuple(feature_names):
+                raise PreprocessingCompatibilityError(
+                    f"Model '{resolved_version}' preprocessor feature contract does not match model features."
+                )
 
         if not hasattr(model, "predict_proba"):
             raise PredictionExecutionError(
@@ -154,6 +195,7 @@ class ProductionInferenceService:
             lifecycle_stage=lifecycle_stage,
             feature_names=tuple(feature_names),
             metadata=model_info,
+            preprocessor=preprocessor,
         )
 
     def validate_features(
@@ -161,6 +203,7 @@ class ProductionInferenceService:
         data: pd.DataFrame | dict[str, Any],
         expected_features: tuple[str, ...] | list[str],
         strict_unexpected_columns: bool = False,
+        strict_column_order: bool = False,
     ) -> pd.DataFrame:
         """Validate presence, order, types, bounds, and non-null/finite values of model input features."""
         if isinstance(data, dict):
@@ -184,6 +227,13 @@ class ProductionInferenceService:
             raise FeatureSchemaError(
                 f"Missing required model features: {missing_cols}"
             )
+
+        if strict_column_order and isinstance(data, pd.DataFrame):
+            relevant_cols = [col for col in df.columns if col in expected]
+            if relevant_cols != expected:
+                raise FeatureSchemaError(
+                    "Input feature column order does not match the expected model feature contract."
+                )
 
         # Enforce exact column order expected by the trained model
         ordered = df[expected].copy()
@@ -214,19 +264,40 @@ class ProductionInferenceService:
 
         return ordered
 
+    def _prepare_model_input(self, X: pd.DataFrame, handle: LoadedModelHandle) -> Any:
+        """Apply standalone persisted preprocessor when model is not an end-to-end Pipeline."""
+        if handle.preprocessor is None or hasattr(handle.model, "named_steps"):
+            return X
+        try:
+            if isinstance(handle.preprocessor, FittedPreprocessorBundle):
+                return handle.preprocessor.transform(X, strict_column_order=True)
+            return handle.preprocessor.transform(X)
+        except Exception as exc:
+            logger.error(
+                "inference_preprocessing_failed",
+                extra={"model_version": handle.model_version, "error_type": type(exc).__name__},
+            )
+            raise FeatureSchemaError(f"Inference preprocessing failed: {exc}") from exc
+
     def predict_single(
         self,
         features: dict[str, Any] | pd.DataFrame,
         model_handle: LoadedModelHandle | None = None,
+        strict_column_order: bool = False,
     ) -> SingleInferenceResult:
         """Validate features and execute single-record probability inference."""
         handle = model_handle or self.load_production_model()
-        X = self.validate_features(features, handle.feature_names)
+        X = self.validate_features(
+            features,
+            handle.feature_names,
+            strict_column_order=strict_column_order,
+        )
         if len(X) != 1:
             raise FeatureSchemaError("predict_single expects exactly one input record.")
 
+        model_input = self._prepare_model_input(X, handle)
         try:
-            probs = handle.model.predict_proba(X)[:, 1]
+            probs = handle.model.predict_proba(model_input)[:, 1]
             prob = float(probs[0])
         except Exception as exc:
             raise PredictionExecutionError(
@@ -278,8 +349,9 @@ class ProductionInferenceService:
         probabilities: dict[int, float] = {}
         if valid_rows:
             X_valid = pd.concat(valid_rows, ignore_index=True)
+            model_input = self._prepare_model_input(X_valid, handle)
             try:
-                raw_probs = handle.model.predict_proba(X_valid)[:, 1]
+                raw_probs = handle.model.predict_proba(model_input)[:, 1]
             except Exception as exc:
                 raise PredictionExecutionError(
                     f"Model '{handle.model_version}' failed during batch inference."

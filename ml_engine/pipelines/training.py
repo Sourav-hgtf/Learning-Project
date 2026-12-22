@@ -1,26 +1,29 @@
-"""Classification Training Pipeline (TICKET-201, TICKET-202, TICKET-203, TICKET-204).
+"""Classification Training Pipeline (TICKET-201, TICKET-202, TICKET-203, TICKET-204, TASK 6).
 
 Trains Logistic Regression baseline and candidate models (Random Forest, Gradient Boosting)
-using stratified splits and SMOTE applied strictly on the training fold.
-
-TASK-21: Added ``data_source`` parameter for dataset traceability in the model registry.
+using stratified splits, centralized preprocessing fitted strictly on X_train, and SMOTE
+applied strictly on the training partition.
 """
 
+from datetime import datetime, timezone
+import logging
+from pathlib import Path
+import platform
+import subprocess
 from typing import Any
+
+import imblearn
 from imblearn.over_sampling import SMOTE
 from imblearn.pipeline import Pipeline as ImbPipeline
+import joblib
 import numpy as np
 import pandas as pd
-from sklearn.compose import ColumnTransformer
+import sklearn
 from sklearn.ensemble import GradientBoostingClassifier, RandomForestClassifier
 from sklearn.linear_model import LogisticRegression
 from sklearn.model_selection import train_test_split
-from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
 from ml_engine.config import (
-    CATEGORICAL_FEATURES,
-    DERIVED_FEATURES,
-    NUMERICAL_FEATURES,
     PROCESSED_DATA_DIR,
     RANDOM_STATE,
     SMOTE_SAMPLING_STRATEGY,
@@ -28,83 +31,108 @@ from ml_engine.config import (
     TEST_SIZE,
 )
 from ml_engine.pipelines.evaluation import evaluate_classifier
-from ml_engine.registry.model_registry import ModelRegistry
+from ml_engine.pipelines.preprocessing import (
+    FittedPreprocessorBundle,
+    build_preprocessor,
+    validate_predictive_feature_columns,
+)
+from ml_engine.registry.model_registry import ModelRegistry, compute_file_sha256
 from ml_engine.schema import (
     FEATURE_CONTRACT_VERSION,
+    PREPROCESSING_VERSION,
     PROCESSED_FEATURE_SCHEMA,
     SCHEMA_VERSION,
     DataValidationError,
     validate_dataframe,
 )
 
+logger = logging.getLogger("telecom_churn.training")
 
-def build_preprocessor() -> ColumnTransformer:
-    """Construct Scikit-learn ColumnTransformer for numerical scaling and categorical OHE."""
-    num_cols = NUMERICAL_FEATURES + [f for f in DERIVED_FEATURES if f != "tenure_bucket"]
-    cat_cols = CATEGORICAL_FEATURES + ["tenure_bucket"]
 
-    preprocessor = ColumnTransformer(
-        transformers=[
-            ("num", StandardScaler(), num_cols),
-            ("cat", OneHotEncoder(handle_unknown="ignore", sparse_output=False), cat_cols),
-        ]
-    )
-    return preprocessor
+def _get_git_commit_sha() -> str | None:
+    try:
+        res = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            return res.stdout.strip()
+    except Exception:
+        pass
+    return None
+
+
+def _get_dependency_versions() -> dict[str, str]:
+    return {
+        "python": platform.python_version(),
+        "scikit_learn": sklearn.__version__,
+        "pandas": pd.__version__,
+        "numpy": np.__version__,
+        "imbalanced_learn": imblearn.__version__,
+        "joblib": joblib.__version__,
+    }
 
 
 def train_churn_classification_pipeline(
-    processed_data_path: str | None = None,
+    processed_data_path: str | Path | None = None,
     promote_best: bool = True,
     data_source: str = "synthetic",
+    dataset_id: str | None = None,
+    dataset_version: str | None = None,
 ) -> dict[str, Any]:
-    """Execute complete supervised training workflow.
-
-    Args:
-        processed_data_path: Path to processed Parquet features file.
-            Defaults to ``data/processed/customer_features.parquet``.
-        promote_best: If True, promote the best-performing model to production.
-        data_source: Tag indicating which dataset produced the features.
-            ``"synthetic"`` (default) | ``"kaggle"``.  Stored in model registry
-            metadata for full traceability (TASK-21).
-
-    Returns:
-        Report dict comparing baseline and candidate models, including
-        ``data_source`` for auditability.
-    """
+    """Execute complete supervised training workflow with centralized preprocessing & traceability."""
     if processed_data_path is None:
         processed_data_path = PROCESSED_DATA_DIR / "customer_features.parquet"
+    data_path = Path(processed_data_path)
+    training_timestamp = datetime.now(timezone.utc).isoformat()
+    resolved_dataset_id = dataset_id or f"training:{data_source}"
+    dataset_checksum = compute_file_sha256(data_path) if data_path.exists() else None
+    resolved_dataset_version = dataset_version or (
+        f"sha256:{dataset_checksum[:12]}" if dataset_checksum else "untracked"
+    )
 
-    df = pd.read_parquet(processed_data_path)
+    try:
+        df = pd.read_parquet(data_path)
+    except Exception as exc:
+        logger.error("training_data_load_failed", extra={"dataset_id": resolved_dataset_id})
+        raise DataValidationError(f"Failed to load training dataset '{data_path.name}'.") from exc
 
-    # TASK 5: Validate training dataset against centralized schema before training
+    # TASK 5 & 6: Validate training dataset against centralized schema before training
     validation_report = validate_dataframe(
         df,
         schema_spec=PROCESSED_FEATURE_SCHEMA,
-        dataset_id=f"training:{data_source}",
+        dataset_id=resolved_dataset_id,
         strict_unexpected_columns=False,
         require_unique_customer_id=True,
         require_target=True,
     )
     if validation_report["schema_errors"] or validation_report["invalid_records"] > 0:
+        logger.warning(
+            "training_validation_rejected",
+            extra={
+                "dataset_id": resolved_dataset_id,
+                "invalid_records": validation_report["invalid_records"],
+            },
+        )
         raise DataValidationError(
             f"Training dataset failed schema validation (status={validation_report['overall_status']}, "
             f"invalid_records={validation_report['invalid_records']}, "
             f"schema_errors={validation_report['schema_errors']})."
         )
-    
-    # Feature columns used in model
-    feature_cols = [c for c in df.columns if c not in ["customer_id", "name", "phone", "email", TARGET_COL]]
+
+    # Explicitly exclude identifiers/PII/target and validate against MODEL_FEATURE_SET
+    raw_feature_cols = [c for c in df.columns if c not in ["customer_id", "name", "phone", "email", TARGET_COL]]
+    feature_cols = validate_predictive_feature_columns(raw_feature_cols)
     X = df[feature_cols]
     y = df[TARGET_COL].values
 
-    # TICKET-201: Stratified train/test split
+    # TICKET-201: Stratified train/test split BEFORE any scaling/encoding/SMOTE
     X_train, X_test, y_train, y_test = train_test_split(
         X, y, test_size=TEST_SIZE, random_state=RANDOM_STATE, stratify=y
     )
-
-    print(f"Training split shape: {X_train.shape}, Test split shape: {X_test.shape}")
-    print(f"Train churn ratio: {y_train.mean():.4f}, Test churn ratio: {y_test.mean():.4f}")
-    print(f"Data source: {data_source}")
 
     models_to_evaluate = {
         "Baseline_LogisticRegression": LogisticRegression(max_iter=1000, random_state=RANDOM_STATE),
@@ -113,44 +141,50 @@ def train_churn_classification_pipeline(
     }
 
     registry = ModelRegistry()
-    eval_results = {}
+    eval_results: dict[str, Any] = {}
     best_model_name = None
     best_score = -1.0
     best_pipeline = None
 
     for model_name, clf in models_to_evaluate.items():
-        preprocessor = build_preprocessor()
+        preprocessor = build_preprocessor(feature_cols)
         smote = SMOTE(sampling_strategy=SMOTE_SAMPLING_STRATEGY, random_state=RANDOM_STATE)
 
-        # Imbalance-learn pipeline ensures SMOTE is fit ONLY on training folds
+        # Imbalance-learn pipeline fits preprocessor & SMOTE ONLY on training partition
         pipeline = ImbPipeline([
             ("preprocessor", preprocessor),
             ("smote", smote),
-            ("classifier", clf)
+            ("classifier", clf),
         ])
 
-        print(f"Fitting model: {model_name}...")
         pipeline.fit(X_train, y_train)
 
-        # Inference on Test set (SMOTE is NOT applied here)
+        # Inference on Test set (preprocessor only transforms; SMOTE is skipped)
         y_pred = pipeline.predict(X_test)
         y_proba = pipeline.predict_proba(X_test)[:, 1]
 
         metrics = evaluate_classifier(y_test, y_pred, y_proba)
         eval_results[model_name] = metrics
 
-        # Select best model based on Recall & PR-AUC (prioritized for imbalance)
         composite_score = 0.6 * metrics["recall"] + 0.4 * metrics["pr_auc"]
         if composite_score > best_score:
             best_score = composite_score
             best_model_name = model_name
             best_pipeline = pipeline
 
-    print(f"Best model selected: {best_model_name} with composite score: {best_score:.4f}")
-
-    # Register models — include data_source for full traceability (TASK-21)
     version_str = f"v{int(pd.Timestamp.now().timestamp())}"
-    if promote_best and best_pipeline:
+    git_sha = _get_git_commit_sha()
+    dep_versions = _get_dependency_versions()
+
+    if promote_best and best_pipeline is not None and best_model_name is not None:
+        fitted_preprocessor = best_pipeline.named_steps["preprocessor"]
+        preprocessor_bundle = FittedPreprocessorBundle(
+            preprocessor=fitted_preprocessor,
+            feature_names=tuple(feature_cols),
+            preprocessing_version=PREPROCESSING_VERSION,
+            schema_version=SCHEMA_VERSION,
+            feature_contract_version=FEATURE_CONTRACT_VERSION,
+        )
         registry.register_model(
             model=best_pipeline,
             model_name=best_model_name,
@@ -158,22 +192,49 @@ def train_churn_classification_pipeline(
             metrics=eval_results[best_model_name],
             feature_names=feature_cols,
             hyperparameters={
-                "random_state": RANDOM_STATE, 
+                "random_state": RANDOM_STATE,
                 "test_size": TEST_SIZE,
                 "data_source": data_source,
             },
             promote=True,
             schema_version=SCHEMA_VERSION,
             feature_contract_version=FEATURE_CONTRACT_VERSION,
+            preprocessor=preprocessor_bundle,
+            preprocessing_version=PREPROCESSING_VERSION,
+            dataset_id=resolved_dataset_id,
+            dataset_version=resolved_dataset_version,
+            dataset_checksum=dataset_checksum,
+            training_timestamp=training_timestamp,
+            git_commit_sha=git_sha,
+            dependency_versions=dep_versions,
         )
+
+    logger.info(
+        "training_completed",
+        extra={
+            "model_name": best_model_name,
+            "model_version": version_str,
+            "dataset_id": resolved_dataset_id,
+            "schema_version": SCHEMA_VERSION,
+            "feature_contract_version": FEATURE_CONTRACT_VERSION,
+            "preprocessing_version": PREPROCESSING_VERSION,
+        },
+    )
 
     return {
         "status": "SUCCESS",
         "best_model_name": best_model_name,
         "promoted_version": version_str,
         "data_source": data_source,
+        "dataset_id": resolved_dataset_id,
+        "dataset_version": resolved_dataset_version,
+        "dataset_checksum": dataset_checksum,
         "schema_version": SCHEMA_VERSION,
         "feature_contract_version": FEATURE_CONTRACT_VERSION,
+        "preprocessing_version": PREPROCESSING_VERSION,
+        "training_timestamp": training_timestamp,
+        "git_commit_sha": git_sha,
+        "dependency_versions": dep_versions,
         "metrics_summary": eval_results,
     }
 

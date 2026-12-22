@@ -6,12 +6,146 @@ Verifies that:
 3. No fallback mock functions exist in the prediction pipeline.
 """
 
+from datetime import datetime, timezone
+
 from fastapi.testclient import TestClient
 import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
 from backend.app.main import app
 from backend.app.core.security import create_access_token
+from backend.app.db.base import Base
+from backend.app.db.models.customer import CustomerScore
+from backend.app.db.models.scoring_run import CustomerPredictionSnapshot, ScoringRun
+from backend.app.db.models.user import User
+from backend.app.db.session import get_db
+from ml_engine.schema import FEATURE_CONTRACT_VERSION, SCHEMA_VERSION
 
 client = TestClient(app)
+
+
+@pytest.fixture(autouse=True)
+def isolated_db(tmp_path):
+    """Provide an isolated SQLite DB seeded with deterministic customers and completed snapshots."""
+    db_file = tmp_path / "real_ml_no_fallbacks.db"
+    test_engine = create_engine(f"sqlite:///{db_file}", connect_args={"check_same_thread": False})
+    Base.metadata.create_all(bind=test_engine)
+    TestSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=test_engine)
+
+    db = TestSessionLocal()
+    try:
+        db.add(
+            User(
+                id="usr-admin-001",
+                email="samalsouravranjan@gmail.com",
+                username="admin",
+                full_name="Admin User",
+                password_hash="not-used-in-token-test",
+                role="Admin",
+                is_active=True,
+            )
+        )
+        db.add_all(
+            [
+                CustomerScore(
+                    customer_id="CUST-10164",
+                    tenure_months=12,
+                    monthly_charges=89.0,
+                    total_charges=1068.0,
+                    contract_type="Month-to-Month",
+                    plan_tier="Pro",
+                    payment_method="Credit Card",
+                    churn_probability=0.82,
+                    risk_tier="High",
+                    clv=2100.0,
+                    priority_score=84.0,
+                    cluster_id=2,
+                ),
+                CustomerScore(
+                    customer_id="CUST-10006",
+                    tenure_months=48,
+                    monthly_charges=45.0,
+                    total_charges=2160.0,
+                    contract_type="Two Year",
+                    plan_tier="Basic",
+                    payment_method="Bank Transfer",
+                    churn_probability=0.14,
+                    risk_tier="Low",
+                    clv=3200.0,
+                    priority_score=22.0,
+                    cluster_id=0,
+                ),
+            ]
+        )
+        now = datetime.now(timezone.utc)
+        db.add(
+            ScoringRun(
+                id="run-nomock-001",
+                status="SUCCEEDED",
+                model_name="Candidate_RandomForest",
+                model_version="v_nomock_001",
+                schema_version=SCHEMA_VERSION,
+                feature_contract_version=FEATURE_CONTRACT_VERSION,
+                total_records=2,
+                successful_records=2,
+                failed_records=0,
+                started_at=now,
+                completed_at=now,
+                created_at=now,
+                updated_at=now,
+            )
+        )
+        db.add_all(
+            [
+                CustomerPredictionSnapshot(
+                    scoring_run_id="run-nomock-001",
+                    customer_id="CUST-10164",
+                    model_name="Candidate_RandomForest",
+                    model_version="v_nomock_001",
+                    churn_probability=0.82,
+                    risk_tier="High",
+                    priority_score=84.0,
+                    clv=2100.0,
+                    cluster_id=2,
+                    threshold=0.50,
+                    status="SUCCEEDED",
+                    prediction_timestamp=now,
+                    created_at=now,
+                ),
+                CustomerPredictionSnapshot(
+                    scoring_run_id="run-nomock-001",
+                    customer_id="CUST-10006",
+                    model_name="Candidate_RandomForest",
+                    model_version="v_nomock_001",
+                    churn_probability=0.14,
+                    risk_tier="Low",
+                    priority_score=22.0,
+                    clv=3200.0,
+                    cluster_id=0,
+                    threshold=0.50,
+                    status="SUCCEEDED",
+                    prediction_timestamp=now,
+                    created_at=now,
+                ),
+            ]
+        )
+        db.commit()
+    finally:
+        db.close()
+
+    def override_get_db():
+        session = TestSessionLocal()
+        try:
+            yield session
+        finally:
+            session.close()
+
+    app.dependency_overrides[get_db] = override_get_db
+    try:
+        yield TestSessionLocal
+    finally:
+        app.dependency_overrides.clear()
 
 
 @pytest.fixture

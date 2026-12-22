@@ -260,6 +260,15 @@
       "row_count": 500,
       "registered_at": "2026-12-22T15:37:01.759055+00:00",
       "notes": "Cell2Cell Kaggle dataset. Raw file: tmp0j57s_xx.csv"
+    },
+    "synthetic_raw_usage": {
+      "name": "synthetic_raw_usage",
+      "source": "synthetic",
+      "path": "/private/var/folders/rk/hmwcksgn2wgfgmwh94xn78600000gn/T/pytest-of-souravranjansamal/pytest-24/test_9_10_11_ingestion_checksu0/raw_usage.csv",
+      "sha256": "61747faa4185f89f34f3747e3b741c08fa5b2fb1777533b47458b39ae435449a",
+      "row_count": 9,
+      "registered_at": "2026-12-22T17:35:40.355459+00:00",
+      "notes": "Synthetic telecom dataset"
     }
   }
 }

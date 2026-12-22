@@ -129,7 +129,7 @@ def _parse_explanation_from_json(raw_json_str: str | None) -> tuple[list[Feature
 
 
 def _compute_customer_prediction(customer_id: str, request_id: str | None = None, db: Session | None = None) -> PredictResponse:
-    """Look up customer score from database, generate real prediction, and persist inference record."""
+    """Retrieve the latest completed prediction snapshot for a customer and persist lookup history."""
     cid_clean = customer_id.strip()
     _t0 = time.time()
     metrics_collector.inc("prediction_requests_total")
@@ -140,52 +140,66 @@ def _compute_customer_prediction(customer_id: str, request_id: str | None = None
         close_db = True
 
     try:
+        from backend.app.db.repositories.scoring_run_repo import ScoringRunRepository
+
         row = db.query(CustomerScore).filter(
             func.lower(CustomerScore.customer_id) == cid_clean.lower()
         ).first()
 
-        if not row:
+        if row is not None:
+            # Validate data quality prior to returning/persisting prediction (TASK 11)
+            from backend.app.services.data_quality import DataQualityEngine
+            dq_engine = DataQualityEngine()
+            row_dict = {col.name: getattr(row, col.name) for col in CustomerScore.__table__.columns}
+            dq_res = dq_engine.validate_record(row_dict)
+            if not dq_res["can_proceed_to_inference"]:
+                metrics_collector.inc("data_quality_failures_total")
+                metrics_collector.inc("prediction_errors_total")
+                log_audit_event(
+                    actor_email="system",
+                    actor_role="system",
+                    action="PREDICTION_REJECTED_DATA_QUALITY",
+                    target_resource=f"customer:{cid_clean[:8]}",
+                    details=f"Quality score {dq_res['quality_score']} status {dq_res['quality_status']}",
+                    request_id=request_id,
+                    event_type="PREDICTION_REJECTED_DATA_QUALITY",
+                    status="FAILURE",
+                )
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail={
+                        "error_code": "DATA_QUALITY_VALIDATION_FAILED",
+                        "message": f"Critical data quality validation failed for subscriber '{cid_clean}'. Inference blocked.",
+                        "quality_score": dq_res["quality_score"],
+                        "quality_status": dq_res["quality_status"],
+                        "issues": dq_res["issues"],
+                        "request_id": request_id,
+                    },
+                )
+
+        resolved_cid = row.customer_id if row is not None else cid_clean
+        snapshot = ScoringRunRepository(db).get_latest_successful_prediction(resolved_cid)
+        if snapshot is None:
+            detail_msg = (
+                f"No completed prediction snapshot found for subscriber '{cid_clean}'. Run batch scoring to generate versioned predictions."
+                if row is not None
+                else f"Subscriber record '{cid_clean}' not found in database (no completed prediction snapshot exists)."
+            )
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Subscriber record '{cid_clean}' not found in database. Run batch scoring to ingest new records.",
+                detail=detail_msg,
             )
 
-        # Validate data quality prior to inference (TASK 11)
-        from backend.app.services.data_quality import DataQualityEngine
-        dq_engine = DataQualityEngine()
-        row_dict = {col.name: getattr(row, col.name) for col in CustomerScore.__table__.columns}
-        dq_res = dq_engine.validate_record(row_dict)
-        if not dq_res["can_proceed_to_inference"]:
-            metrics_collector.inc("data_quality_failures_total")
-            metrics_collector.inc("prediction_errors_total")
-            log_audit_event(
-                actor_email="system",
-                actor_role="system",
-                action="PREDICTION_REJECTED_DATA_QUALITY",
-                target_resource=f"customer:{cid_clean[:8]}",
-                details=f"Quality score {dq_res['quality_score']} status {dq_res['quality_status']}",
-                request_id=request_id,
-                event_type="PREDICTION_REJECTED_DATA_QUALITY",
-                status="FAILURE",
-            )
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail={
-                    "error_code": "DATA_QUALITY_VALIDATION_FAILED",
-                    "message": f"Critical data quality validation failed for subscriber '{cid_clean}'. Inference blocked.",
-                    "quality_score": dq_res["quality_score"],
-                    "quality_status": dq_res["quality_status"],
-                    "issues": dq_res["issues"],
-                    "request_id": request_id,
-                },
-            )
-
-        now_iso = datetime.now(timezone.utc).isoformat()
-        prob = float(row.churn_probability)
-        risk_tier = calculate_risk_tier(prob)
+        snapshot_ts_iso = (
+            snapshot.prediction_timestamp.isoformat()
+            if snapshot.prediction_timestamp is not None
+            else datetime.now(timezone.utc).isoformat()
+        )
+        prob = float(snapshot.churn_probability)
+        threshold_val = float(snapshot.threshold) if snapshot.threshold is not None else 0.50
+        risk_tier = snapshot.risk_tier or calculate_risk_tier(prob)
         confidence = round(max(prob, 1.0 - prob), 4)
-        pred_binary = 1 if prob >= 0.50 else 0
-        threshold_val = 0.50
+        pred_binary = 1 if prob >= threshold_val else 0
 
         # Decision transparency
         if prob >= threshold_val:
@@ -195,10 +209,11 @@ def _compute_customer_prediction(customer_id: str, request_id: str | None = None
             decision_str = "STANDARD_MONITORING"
             decision_reason_str = f"Predicted churn probability ({(prob * 100):.1f}%) is below the retention intervention threshold ({(threshold_val * 100):.1f}%)."
 
-        # Parse SHAP top features and detailed explanation
+        # Parse SHAP top features and detailed explanation from the snapshot (falling back to row only if snapshot lacks them)
+        raw_shap_json = snapshot.shap_json if snapshot.shap_json else (row.shap_json if row is not None else None)
         _t_expl0 = time.time()
         try:
-            top_features, detailed_explanation = _parse_explanation_from_json(row.shap_json)
+            top_features, detailed_explanation = _parse_explanation_from_json(raw_shap_json)
             metrics_collector.inc("explanations_generated_total")
         except Exception:
             top_features = []
@@ -211,35 +226,27 @@ def _compute_customer_prediction(customer_id: str, request_id: str | None = None
         expl_latency_ms = round((time.time() - _t_expl0) * 1000, 2)
         metrics_collector.observe("explanation_latency_ms", expl_latency_ms)
 
-        rec_data = json.loads(row.recommendation_json) if row.recommendation_json else {}
+        raw_rec_json = snapshot.recommendation_json if snapshot.recommendation_json else (row.recommendation_json if row is not None else None)
+        rec_data = json.loads(raw_rec_json) if raw_rec_json else {}
         rec_action = rec_data.get("action_name", "Standard Retention Engagement")
 
-        from ml_engine.registry.model_registry import ModelNotFoundError, ModelRegistry, RegistryCorruptedError
-        registry = ModelRegistry()
-        try:
-            active_m_info = registry.get_active_model_info()
-            active_model_name = active_m_info["model_name"]
-            active_model_version = active_m_info["version"]
-        except (ModelNotFoundError, RegistryCorruptedError, KeyError) as exc:
-            raise HTTPException(
-                status_code=503,
-                detail=f"Active production model metadata is unavailable: {exc}",
-            )
+        snapshot_model_name = snapshot.model_name
+        snapshot_model_version = snapshot.model_version
 
         pred_id = f"pred-{uuid.uuid4().hex[:12]}"
 
-        # Persist inference record in prediction_history
+        # Persist lookup record in prediction_history using the snapshot's authoritative model attribution
         pred_record = PredictionHistory(
             prediction_id=pred_id,
-            customer_id=row.customer_id,
+            customer_id=snapshot.customer_id,
             churn_probability=round(prob, 4),
             prediction=pred_binary,
             risk_tier=risk_tier,
             confidence_score=confidence,
             threshold=threshold_val,
-            model_name=active_model_name,
-            model_version=active_model_version,
-            prediction_timestamp=now_iso,
+            model_name=snapshot_model_name,
+            model_version=snapshot_model_version,
+            prediction_timestamp=snapshot_ts_iso,
             recommended_action=rec_action,
             explanation_json=json.dumps(detailed_explanation.model_dump()),
         )
@@ -254,25 +261,27 @@ def _compute_customer_prediction(customer_id: str, request_id: str | None = None
             actor_role="system",
             action="PREDICTION_COMPLETED",
             target_resource=f"customer:{cid_clean[:8]}",
-            details=f"risk_tier={risk_tier} prob={round(prob, 3)} model={active_model_version} latency_ms={pred_latency_ms} explanation_status={detailed_explanation.explanation_status} num_drivers={len(detailed_explanation.top_positive_drivers) + len(detailed_explanation.top_negative_drivers)}",
+            details=f"risk_tier={risk_tier} prob={round(prob, 3)} model={snapshot_model_version} run_id={snapshot.scoring_run_id} latency_ms={pred_latency_ms} explanation_status={detailed_explanation.explanation_status} num_drivers={len(detailed_explanation.top_positive_drivers) + len(detailed_explanation.top_negative_drivers)}",
             request_id=request_id,
-            model_version=active_model_version,
+            model_version=snapshot_model_version,
             event_type="PREDICTION_COMPLETED",
             status="SUCCESS",
         )
 
         return PredictResponse(
             prediction_id=pred_id,
-            customer_id=row.customer_id,
+            customer_id=snapshot.customer_id,
             churn_probability=round(prob, 4),
             risk_tier=risk_tier,
             confidence_score=confidence,
             threshold=threshold_val,
             decision=decision_str,
             decision_reason=decision_reason_str,
-            model_name=active_model_name,
-            model_version=active_model_version,
-            prediction_timestamp=now_iso,
+            model_name=snapshot_model_name,
+            model_version=snapshot_model_version,
+            scoring_run_id=snapshot.scoring_run_id,
+            prediction_source="STORED_SNAPSHOT",
+            prediction_timestamp=snapshot_ts_iso,
             top_features=top_features,
             recommended_action=rec_action,
             explanation=detailed_explanation,

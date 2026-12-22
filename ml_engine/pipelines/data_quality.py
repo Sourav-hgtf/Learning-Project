@@ -80,7 +80,7 @@ def validate_and_filter_raw_data(
 
 
 def clean_and_impute_missing(df: pd.DataFrame) -> pd.DataFrame:
-    """Clean optional non-critical columns without silently inventing critical fields."""
+    """Clean optional non-critical columns using deterministic contract defaults (never batch medians)."""
     df_clean = df.copy()
     critical_fields = {
         name for name, spec in RAW_USAGE_SCHEMA.items() if spec.required and not spec.nullable
@@ -91,9 +91,7 @@ def clean_and_impute_missing(df: pd.DataFrame) -> pd.DataFrame:
         if col in critical_fields:
             continue
         if col in df_clean.columns and df_clean[col].isnull().sum() > 0:
-            median_val = df_clean[col].median()
-            if pd.notna(median_val):
-                df_clean[col] = df_clean[col].fillna(median_val)
+            df_clean[col] = df_clean[col].fillna(0.0)
 
     cat_cols = df_clean.select_dtypes(include=["object", "string"]).columns
     for col in cat_cols:

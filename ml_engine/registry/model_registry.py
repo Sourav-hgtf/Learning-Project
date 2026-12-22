@@ -11,6 +11,13 @@ from pathlib import Path
 from typing import Any
 import joblib
 from ml_engine.config import MODEL_REGISTRY_DIR
+from ml_engine.schema import (
+    FEATURE_CONTRACT_VERSION,
+    PREPROCESSING_VERSION,
+    SCHEMA_VERSION,
+    check_preprocessing_compatibility,
+    check_schema_compatibility,
+)
 
 
 LIFECYCLE_STAGES = (
@@ -123,10 +130,18 @@ class ModelRegistry:
         hyperparameters: dict[str, Any],
         promote: bool = False,
         evaluation_run_id: str | None = None,
-        schema_version: str | None = None,
-        feature_contract_version: str | None = None,
+        schema_version: str | None = SCHEMA_VERSION,
+        feature_contract_version: str | None = FEATURE_CONTRACT_VERSION,
+        preprocessor: Any | None = None,
+        preprocessing_version: str | None = PREPROCESSING_VERSION,
+        dataset_id: str | None = None,
+        dataset_version: str | None = None,
+        dataset_checksum: str | None = None,
+        training_timestamp: str | None = None,
+        git_commit_sha: str | None = None,
+        dependency_versions: dict[str, str] | None = None,
     ) -> str:
-        """Register a trained model artifact, SHA-256 checksum, and its metadata."""
+        """Register a trained model artifact, optional preprocessor artifact, SHA-256 checksums, and provenance."""
         artifact_filename = f"{model_name}_{version}.joblib"
         artifact_path = self.registry_dir / artifact_filename
 
@@ -134,20 +149,39 @@ class ModelRegistry:
         joblib.dump(model, artifact_path)
         sha256_hash = compute_file_sha256(artifact_path)
 
+        preprocessor_path_str: str | None = None
+        preprocessor_sha256: str | None = None
+        if preprocessor is not None:
+            prep_filename = f"{model_name}_{version}_preprocessor.joblib"
+            prep_path = self.registry_dir / prep_filename
+            joblib.dump(preprocessor, prep_path)
+            preprocessor_path_str = str(prep_path)
+            preprocessor_sha256 = compute_file_sha256(prep_path)
+
         meta = self._load_metadata()
         has_metrics = isinstance(metrics, dict) and any(
             isinstance(metrics.get(k), (int, float)) for k in ("precision", "recall", "f1", "roc_auc", "pr_auc")
         )
         lifecycle_stage = "PRODUCTION" if promote else ("APPROVED" if has_metrics else "TRAINED")
+        now_iso = datetime.now(timezone.utc).isoformat()
         meta["models"][version] = {
             "model_name": model_name,
             "version": version,
             "artifact_path": str(artifact_path),
             "sha256": sha256_hash,
-            "registered_at": datetime.now(timezone.utc).isoformat(),
+            "preprocessor_path": preprocessor_path_str,
+            "preprocessor_sha256": preprocessor_sha256,
+            "preprocessing_version": preprocessing_version,
+            "registered_at": now_iso,
+            "training_timestamp": training_timestamp or now_iso,
             "evaluation_run_id": evaluation_run_id or f"eval-{version}",
             "schema_version": schema_version,
             "feature_contract_version": feature_contract_version,
+            "dataset_id": dataset_id,
+            "dataset_version": dataset_version,
+            "dataset_checksum": dataset_checksum,
+            "git_commit_sha": git_commit_sha,
+            "dependency_versions": dependency_versions or {},
             "metrics": metrics,
             "feature_names": feature_names,
             "hyperparameters": hyperparameters,
@@ -185,6 +219,39 @@ class ModelRegistry:
 
         model = joblib.load(art_path)
         return model, m_info
+
+    def get_preprocessor(self, version: str | None = None) -> tuple[Any | None, dict[str, Any]]:
+        """Retrieve and integrity-verify the persisted preprocessing artifact for a model version."""
+        meta = self._load_metadata()
+        if version is None:
+            m_info = self.get_active_model_info()
+        else:
+            if version not in meta["models"]:
+                raise ModelNotFoundError(f"Model version '{version}' not found in registry.")
+            m_info = meta["models"][version]
+            if not isinstance(m_info, dict):
+                raise RegistryCorruptedError(f"Metadata for model version '{version}' is corrupted.")
+
+        raw_prep_path = m_info.get("preprocessor_path")
+        if not raw_prep_path:
+            return None, m_info
+
+        candidate = Path(raw_prep_path)
+        if not candidate.exists():
+            relocated = self.registry_dir / candidate.name
+            candidate = relocated if relocated.exists() else candidate
+        if not candidate.exists():
+            raise FileNotFoundError(f"Preprocessing artifact missing for model '{m_info.get('version')}'.")
+
+        expected_hash = m_info.get("preprocessor_sha256")
+        if isinstance(expected_hash, str) and expected_hash.strip():
+            actual_hash = compute_file_sha256(candidate)
+            if not actual_hash or not hmac.compare_digest(actual_hash, expected_hash.strip()):
+                raise RegistryCorruptedError(
+                    f"Preprocessing artifact checksum mismatch for model '{m_info.get('version')}'."
+                )
+
+        return joblib.load(candidate), m_info
 
     def get_active_model_info(self) -> dict[str, Any]:
         """Retrieve authoritative metadata dictionary for the active production model."""
@@ -239,7 +306,27 @@ class ModelRegistry:
             return False
 
         actual_hash = compute_file_sha256(art_path)
-        return bool(actual_hash) and hmac.compare_digest(actual_hash, expected_hash.strip())
+        if not actual_hash or not hmac.compare_digest(actual_hash, expected_hash.strip()):
+            return False
+
+        raw_prep_path = m_info.get("preprocessor_path")
+        expected_prep_hash = m_info.get("preprocessor_sha256")
+        if raw_prep_path or expected_prep_hash:
+            if not isinstance(raw_prep_path, str) or not raw_prep_path.strip():
+                return False
+            if not isinstance(expected_prep_hash, str) or not expected_prep_hash.strip():
+                return False
+            prep_path = Path(raw_prep_path)
+            if not prep_path.exists():
+                relocated = self.registry_dir / prep_path.name
+                prep_path = relocated if relocated.exists() else prep_path
+            if not prep_path.exists():
+                return False
+            actual_prep_hash = compute_file_sha256(prep_path)
+            if not actual_prep_hash or not hmac.compare_digest(actual_prep_hash, expected_prep_hash.strip()):
+                return False
+
+        return True
 
     def list_models(self) -> list[dict[str, Any]]:
         """List all registered models and metadata."""
@@ -291,10 +378,30 @@ class ModelRegistry:
                     f"Cannot transition '{version}' to {target}: evaluation metrics are required."
                 )
 
-        if target in {"STAGING", "PRODUCTION"} and not self.verify_integrity(version):
-            raise LifecycleTransitionError(
-                f"Cannot transition '{version}' to {target}: SHA-256 artifact integrity verification failed."
+        if target in {"STAGING", "PRODUCTION"}:
+            if not self.verify_integrity(version):
+                raise LifecycleTransitionError(
+                    f"Cannot transition '{version}' to {target}: SHA-256 artifact integrity verification failed."
+                )
+            is_compat, compat_msg = check_schema_compatibility(
+                schema_version=m_info.get("schema_version"),
+                feature_contract_version=m_info.get("feature_contract_version"),
+                expected_features=m_info.get("feature_names"),
+                allow_legacy_unversioned=False,
             )
+            if not is_compat:
+                raise LifecycleTransitionError(
+                    f"Cannot transition '{version}' to {target}: {compat_msg}"
+                )
+            if "preprocessing_version" in m_info:
+                prep_ok, prep_msg = check_preprocessing_compatibility(
+                    m_info.get("preprocessing_version"),
+                    allow_legacy_unversioned=False,
+                )
+                if not prep_ok:
+                    raise LifecycleTransitionError(
+                        f"Cannot transition '{version}' to {target}: {prep_msg}"
+                    )
 
         if target == "PRODUCTION":
             return self.promote_model(version)
@@ -325,6 +432,32 @@ class ModelRegistry:
             raise LifecycleTransitionError(
                 f"Model '{version}' in stage '{current_stage}' must be VALIDATED/APPROVED before production promotion."
             )
+
+        feature_names = m_info.get("feature_names")
+        if not isinstance(feature_names, list) or not feature_names:
+            raise LifecycleTransitionError(
+                f"Cannot promote version '{version}': registered feature_names are missing or empty."
+            )
+
+        is_compat, compat_msg = check_schema_compatibility(
+            schema_version=m_info.get("schema_version"),
+            feature_contract_version=m_info.get("feature_contract_version"),
+            expected_features=feature_names,
+            allow_legacy_unversioned=False,
+        )
+        if not is_compat:
+            raise LifecycleTransitionError(
+                f"Cannot promote version '{version}' to PRODUCTION: {compat_msg}"
+            )
+        if "preprocessing_version" in m_info:
+            prep_ok, prep_msg = check_preprocessing_compatibility(
+                m_info.get("preprocessing_version"),
+                allow_legacy_unversioned=False,
+            )
+            if not prep_ok:
+                raise LifecycleTransitionError(
+                    f"Cannot promote version '{version}' to PRODUCTION: {prep_msg}"
+                )
 
         art_path = self._resolve_artifact_path(m_info)
         if not art_path.exists():

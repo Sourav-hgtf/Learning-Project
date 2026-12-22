@@ -30,9 +30,11 @@ logger = logging.getLogger("telecom_churn.schema")
 
 SCHEMA_VERSION = "2.0.0"
 FEATURE_CONTRACT_VERSION = "2.0.0"
+PREPROCESSING_VERSION = "1.0.0"
 
 CUSTOMER_ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9_-]{1,63}$"
 _CUSTOMER_ID_REGEX = re.compile(CUSTOMER_ID_PATTERN)
+_SEMVER_REGEX = re.compile(r"^\d+\.\d+\.\d+$")
 
 
 class SchemaCompatibilityError(ValueError):
@@ -180,6 +182,7 @@ def get_schema_contract_metadata() -> dict[str, Any]:
     return {
         "schema_version": SCHEMA_VERSION,
         "feature_contract_version": FEATURE_CONTRACT_VERSION,
+        "preprocessing_version": PREPROCESSING_VERSION,
         "categorical_features": list(CATEGORICAL_FEATURES),
         "numerical_features": list(NUMERICAL_FEATURES),
         "derived_features": list(DERIVED_FEATURES),
@@ -192,35 +195,84 @@ def check_schema_compatibility(
     schema_version: str | None,
     feature_contract_version: str | None = None,
     expected_features: list[str] | tuple[str, ...] | None = None,
+    *,
+    allow_legacy_unversioned: bool = False,
 ) -> tuple[bool, str]:
-    """Check whether a dataset/model schema and feature contract are compatible with current runtime."""
+    """Check whether a dataset/model schema and feature contract are compatible with current runtime.
+
+    By default (allow_legacy_unversioned=False), missing, None, empty, or malformed
+    schema_version / feature_contract_version metadata fails closed.
+    """
     current_major = SCHEMA_VERSION.split(".")[0]
     current_fc_major = FEATURE_CONTRACT_VERSION.split(".")[0]
 
-    if schema_version is not None:
-        if not isinstance(schema_version, str) or not schema_version.strip():
-            return False, "Schema version is empty or invalid."
-        if schema_version.strip().split(".")[0] != current_major:
+    def _validate_semver(val: str | None, label: str, expected_major: str) -> tuple[bool, str]:
+        if val is None or not isinstance(val, str) or not val.strip():
+            if allow_legacy_unversioned:
+                return True, ""
             return (
                 False,
-                f"Incompatible schema major version '{schema_version}' (expected {current_major}.x).",
+                f"Missing or empty {label}; unversioned legacy models are not permitted.",
             )
+        norm = val.strip()
+        if not _SEMVER_REGEX.match(norm):
+            return (
+                False,
+                f"Malformed {label} '{val}'; expected semantic version MAJOR.MINOR.PATCH.",
+            )
+        if norm.split(".")[0] != expected_major:
+            return (
+                False,
+                f"Incompatible {label} major version '{norm}' (expected {expected_major}.x).",
+            )
+        return True, ""
 
-    if feature_contract_version is not None:
-        if not isinstance(feature_contract_version, str) or not feature_contract_version.strip():
-            return False, "Feature contract version is empty or invalid."
-        if feature_contract_version.strip().split(".")[0] != current_fc_major:
-            return (
-                False,
-                f"Incompatible feature contract major version '{feature_contract_version}' (expected {current_fc_major}.x).",
-            )
+    ok_schema, msg_schema = _validate_semver(schema_version, "schema_version", current_major)
+    if not ok_schema:
+        return False, msg_schema
+
+    ok_fc, msg_fc = _validate_semver(
+        feature_contract_version, "feature_contract_version", current_fc_major
+    )
+    if not ok_fc:
+        return False, msg_fc
 
     if expected_features is not None:
+        if len(expected_features) == 0:
+            return False, "Model feature contract is empty."
         unknown = [f for f in expected_features if f not in PROCESSED_FEATURE_SCHEMA]
         if unknown:
             return False, f"Model feature contract contains unknown features: {unknown}"
 
     return True, "compatible"
+
+
+def check_preprocessing_compatibility(
+    preprocessing_version: str | None,
+    *,
+    allow_legacy_unversioned: bool = False,
+) -> tuple[bool, str]:
+    """Check whether a preprocessing artifact version is compatible with the active runtime."""
+    current_major = PREPROCESSING_VERSION.split(".")[0]
+    if preprocessing_version is None or not isinstance(preprocessing_version, str) or not preprocessing_version.strip():
+        if allow_legacy_unversioned:
+            return True, ""
+        return (
+            False,
+            "Missing or empty preprocessing_version; unversioned preprocessing artifacts are not permitted.",
+        )
+    norm = preprocessing_version.strip()
+    if not _SEMVER_REGEX.match(norm):
+        return (
+            False,
+            f"Malformed preprocessing_version '{preprocessing_version}'; expected semantic version MAJOR.MINOR.PATCH.",
+        )
+    if norm.split(".")[0] != current_major:
+        return (
+            False,
+            f"Incompatible preprocessing_version '{norm}' (major version {norm.split('.')[0]} != {current_major}).",
+        )
+    return True, ""
 
 
 def is_valid_customer_id(value: Any) -> bool:
@@ -475,6 +527,7 @@ def validate_dataframe(
         "dataset_id": dataset_id,
         "schema_version": SCHEMA_VERSION,
         "feature_contract_version": FEATURE_CONTRACT_VERSION,
+        "preprocessing_version": PREPROCESSING_VERSION,
         "validation_timestamp": now_iso,
         "total_records": total_records,
         "valid_records": valid_records,
