@@ -4,7 +4,7 @@ from backend.app.db.models.prediction import PredictionHistory
 from backend.app.db.models.monitoring import MonitoringHistory, PerformanceHistory
 from backend.app.db.models.customer import Customer, CallLog, CustomerScore
 from backend.app.db.models.segment import SegmentProfile
-from backend.app.db.models.user import User
+from backend.app.db.models.user import User, UserSession
 
 # Export all models so Alembic can discover them
 __all__ = [
@@ -18,4 +18,5 @@ __all__ = [
     "CustomerScore",
     "SegmentProfile",
     "User",
+    "UserSession",
 ]

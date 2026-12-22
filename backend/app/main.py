@@ -1,5 +1,6 @@
 """FastAPI Application Entry Point (TASK 10 Production Hardened, TASK 12 Observability)."""
 
+from contextlib import asynccontextmanager
 import time
 import uuid
 from fastapi import FastAPI, Request, status
@@ -18,9 +19,18 @@ from backend.app.core.metrics import metrics_collector
 # Structured logger for the application entry point
 logger = get_logger("telecom_churn.main")
 
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    """Fail fast on startup if JWT signing configuration is missing or weak."""
+    _ = settings.get_jwt_secret
+    yield
+
+
 app = FastAPI(
     title=settings.PROJECT_NAME,
     version=settings.VERSION,
+    lifespan=lifespan,
     openapi_url="/openapi.json" if settings.APP_ENV != "production" or settings.DEBUG else None,
     docs_url="/docs" if settings.APP_ENV != "production" or settings.DEBUG else None,
     redoc_url="/redoc" if settings.APP_ENV != "production" or settings.DEBUG else None,

@@ -1,5 +1,12 @@
 """Global Pytest Configuration and Fixtures for CCATI Test Suite."""
 
+import os
+import secrets
+
+# Ensure tests run with an explicit cryptographically strong signing secret
+# when none is provided by the environment (no hardcoded fallback exists in app config).
+os.environ.setdefault("JWT_SECRET_KEY", secrets.token_urlsafe(48))
+
 import pytest
 from backend.app.db.base import Base
 from backend.app.db.session import engine

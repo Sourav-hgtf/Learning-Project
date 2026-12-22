@@ -230,6 +230,8 @@ def update_user_status(
             )
 
     updated = repo.update_status(target_user, payload.is_active)
+    if not payload.is_active:
+        repo.revoke_all_user_sessions(target_user.id, reason="account_deactivated")
 
     log_audit_event(
         actor_email=current_user.email,

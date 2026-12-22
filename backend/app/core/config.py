@@ -1,7 +1,77 @@
 """Backend Configuration Settings and Environment Settings (TASK 10 Hardened, TASK 12 Observability)."""
 
 from pathlib import Path
+from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+MIN_PRODUCTION_SECRET_LENGTH = 32
+MIN_PRODUCTION_SECRET_UNIQUE_CHARS = 10
+ALLOWED_JWT_ALGORITHMS = {"HS256", "HS384", "HS512"}
+
+_INSECURE_SECRET_EXACT_VALUES = {
+    "",
+    "supersecret_key_change_in_production_environment_12345",
+    "<set-in-environment>",
+    "change_me",
+    "changeme",
+    "change-me",
+    "secret",
+    "secretkey",
+    "secret_key",
+    "your-secret-key",
+    "your_secret_key",
+    "dev-secret",
+    "dev_secret",
+    "default",
+    "password",
+    "12345",
+    "test",
+    "placeholder",
+}
+
+_PLACEHOLDER_SECRET_VALUES = {
+    "<set-in-environment>",
+    "change_me",
+    "changeme",
+    "your-secret-key",
+    "your_secret_key",
+}
+
+
+def validate_jwt_secret(secret: str, *, is_production: bool) -> str:
+    """Validate JWT signing secret without ever logging or echoing its value."""
+    normalized = (secret or "").strip()
+    if not normalized:
+        raise ValueError(
+            "JWT signing secret is not configured. Explicitly set JWT_SECRET_KEY or SECRET_KEY "
+            "in the environment or .env file."
+        )
+
+    lowered = normalized.lower()
+    if lowered in _PLACEHOLDER_SECRET_VALUES:
+        raise ValueError(
+            "JWT signing secret is still set to a placeholder value. "
+            "Configure an explicit signing secret."
+        )
+
+    if is_production:
+        if lowered in _INSECURE_SECRET_EXACT_VALUES:
+            raise ValueError(
+                "Production JWT signing secret is a known insecure default value. "
+                "Generate a strong random secret (e.g., `openssl rand -hex 32`)."
+            )
+        if len(normalized) < MIN_PRODUCTION_SECRET_LENGTH:
+            raise ValueError(
+                f"Production JWT signing secret must be at least {MIN_PRODUCTION_SECRET_LENGTH} characters long."
+            )
+        if len(set(normalized)) < MIN_PRODUCTION_SECRET_UNIQUE_CHARS:
+            raise ValueError(
+                "Production JWT signing secret has insufficient entropy. "
+                "Generate a strong random secret (e.g., `openssl rand -hex 32`)."
+            )
+
+    return normalized
 
 
 class Settings(BaseSettings):
@@ -11,7 +81,7 @@ class Settings(BaseSettings):
     APP_ENV: str = "development"
     DEBUG: bool = False
 
-    SECRET_KEY: str = "supersecret_key_change_in_production_environment_12345"
+    SECRET_KEY: str = ""
     JWT_SECRET_KEY: str = ""
     ALGORITHM: str = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 60  # Short-lived 1-hour access token
@@ -20,8 +90,32 @@ class Settings(BaseSettings):
     ACCOUNT_LOCKOUT_MINUTES: int = 15
 
     @property
+    def is_production(self) -> bool:
+        return self.APP_ENV.strip().lower() in {"production", "prod"}
+
+    @property
     def get_jwt_secret(self) -> str:
-        return self.JWT_SECRET_KEY if self.JWT_SECRET_KEY else self.SECRET_KEY
+        raw_secret = self.JWT_SECRET_KEY.strip() or self.SECRET_KEY.strip()
+        return validate_jwt_secret(raw_secret, is_production=self.is_production)
+
+    @model_validator(mode="after")
+    def validate_security_configuration(self) -> "Settings":
+        if self.ALGORITHM not in ALLOWED_JWT_ALGORITHMS:
+            raise ValueError(
+                f"Unsupported JWT ALGORITHM '{self.ALGORITHM}'. "
+                f"Must be one of: {sorted(ALLOWED_JWT_ALGORITHMS)}."
+            )
+
+        raw_secret = self.JWT_SECRET_KEY.strip() or self.SECRET_KEY.strip()
+        if self.is_production:
+            validate_jwt_secret(raw_secret, is_production=True)
+        elif raw_secret and raw_secret.lower() in _PLACEHOLDER_SECRET_VALUES:
+            raise ValueError(
+                "JWT signing secret is still set to a placeholder value. "
+                "Configure an explicit signing secret."
+            )
+
+        return self
 
     ALLOWED_ORIGINS: str = "http://localhost:5173,http://127.0.0.1:5173,http://localhost:3000,http://localhost:8000"
     MAX_REQUEST_SIZE_BYTES: int = 10 * 1024 * 1024  # 10 MB payload protection

@@ -7,7 +7,11 @@ Provides:
   - GET /auth/me: Retrieve current user identity and permissions
 """
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from datetime import datetime, timedelta, timezone
+import hmac
+from typing import Optional
+import uuid
+from fastapi import APIRouter, Body, Depends, HTTPException, Request, status
 from sqlalchemy.orm import Session
 
 from backend.app.core.audit import log_audit_event
@@ -23,11 +27,13 @@ from backend.app.core.security import (
     create_access_token,
     create_refresh_token,
     decode_access_token,
+    hash_token,
 )
 from backend.app.db.session import get_db
 from backend.app.db.repositories.user_repo import UserRepository
 from backend.app.schemas.auth import (
     LoginRequest,
+    LogoutRequest,
     RefreshTokenRequest,
     TokenResponse,
     UserProfileResponse,
@@ -141,12 +147,27 @@ def login(payload: LoginRequest, request: Request, db: Session = Depends(get_db)
     # Record login success
     user_repo.record_login_success(user)
 
-    # Generate tokens
+    # Create persistent server-side session for refresh-token rotation and revocation
+    session_id = f"ses-{uuid.uuid4().hex}"
+    refresh_expires_delta = timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS)
+    refresh_expires_at = datetime.now(timezone.utc) + refresh_expires_delta
+
+    # Generate tokens bound to the session
     access_token = create_access_token(
-        subject={"sub": user.id, "email": user.email, "role": user.role}
+        subject={"sub": user.id, "email": user.email, "role": user.role},
+        session_id=session_id,
     )
     refresh_token = create_refresh_token(
-        subject={"sub": user.id, "email": user.email}
+        subject={"sub": user.id, "email": user.email},
+        expires_delta=refresh_expires_delta,
+        session_id=session_id,
+    )
+
+    user_repo.create_session(
+        session_id=session_id,
+        user_id=user.id,
+        refresh_token_hash=hash_token(refresh_token),
+        expires_at=refresh_expires_at,
     )
 
     permissions = list(ROLE_PERMISSIONS.get(user.role, set()))
@@ -182,7 +203,7 @@ def refresh_token_endpoint(
     request: Request,
     db: Session = Depends(get_db),
 ):
-    """Exchange a valid refresh token for a new access token."""
+    """Exchange a valid, unrevoked refresh token for a rotated token pair."""
     try:
         token_payload = decode_access_token(payload.refresh_token, expected_type="refresh")
     except ValueError as e:
@@ -193,6 +214,14 @@ def refresh_token_endpoint(
         )
 
     user_id = token_payload.get("sub")
+    session_id = token_payload.get("sid")
+    if not isinstance(session_id, str) or not session_id.strip():
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid refresh token: missing session identifier.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
     user_repo = UserRepository(db)
     user = user_repo.get_by_id(user_id) if user_id else None
 
@@ -203,11 +232,65 @@ def refresh_token_endpoint(
             headers={"WWW-Authenticate": "Bearer"},
         )
 
+    session = user_repo.get_session_by_id(session_id)
+    if not session or session.user_id != user.id:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Refresh token session is invalid or has been revoked.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    if session.is_revoked():
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Refresh token has been revoked.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    if session.is_expired():
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Refresh token has expired.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    presented_hash = hash_token(payload.refresh_token)
+    if not hmac.compare_digest(session.refresh_token_hash, presented_hash):
+        # Detected reuse of a rotated refresh token — revoke the entire session
+        user_repo.revoke_session(session, reason="refresh_token_reuse_detected")
+        log_audit_event(
+            actor_email=user.email,
+            actor_role=user.role,
+            action="AUTH_TOKEN_REFRESH",
+            target_resource="auth:refresh",
+            details="Session revoked due to refresh token reuse detection",
+            request_id=request.headers.get("X-Request-ID"),
+            event_type="AUTH_TOKEN_REFRESH",
+            status="FAILURE",
+        )
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Refresh token has already been used or revoked.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    refresh_expires_delta = timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS)
+    new_refresh_expires_at = datetime.now(timezone.utc) + refresh_expires_delta
+
     new_access_token = create_access_token(
-        subject={"sub": user.id, "email": user.email, "role": user.role}
+        subject={"sub": user.id, "email": user.email, "role": user.role},
+        session_id=session.id,
     )
     new_refresh_token = create_refresh_token(
-        subject={"sub": user.id, "email": user.email}
+        subject={"sub": user.id, "email": user.email},
+        expires_delta=refresh_expires_delta,
+        session_id=session.id,
+    )
+
+    user_repo.rotate_session_refresh_token(
+        session=session,
+        new_refresh_token_hash=hash_token(new_refresh_token),
+        new_expires_at=new_refresh_expires_at,
     )
 
     permissions = list(ROLE_PERMISSIONS.get(user.role, set()))
@@ -240,15 +323,49 @@ def refresh_token_endpoint(
 @router.post("/auth/logout")
 def logout(
     request: Request,
+    payload: Optional[LogoutRequest] = Body(default=None),
     current_user: UserContext = Depends(get_current_user),
+    db: Session = Depends(get_db),
 ):
-    """Terminate the current user session and record audit event."""
+    """Terminate the current user session, revoke refresh tokens, and record audit event."""
+    user_repo = UserRepository(db)
+
+    if current_user.session_id:
+        user_repo.revoke_session_by_id(
+            current_user.session_id,
+            user_id=current_user.user_id,
+            reason="user_logout",
+        )
+
+    if payload and payload.refresh_token:
+        try:
+            ref_payload = decode_access_token(payload.refresh_token, expected_type="refresh")
+        except ValueError as e:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail=f"Invalid or expired refresh token: {str(e)}",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        if ref_payload.get("sub") != current_user.user_id:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Refresh token does not belong to the authenticated user.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        ref_sid = ref_payload.get("sid")
+        if isinstance(ref_sid, str) and ref_sid.strip():
+            user_repo.revoke_session_by_id(
+                ref_sid,
+                user_id=current_user.user_id,
+                reason="user_logout",
+            )
+
     log_audit_event(
         actor_email=current_user.email,
         actor_role=current_user.role,
         action="AUTH_LOGOUT",
         target_resource="auth:logout",
-        details="User logged out",
+        details="User logged out and session revoked",
         request_id=request.headers.get("X-Request-ID"),
         event_type="AUTH_LOGOUT",
         status="SUCCESS",
@@ -264,15 +381,21 @@ def get_current_user_profile(
     """Get current authenticated user identity, role, and permission grants."""
     user_repo = UserRepository(db)
     user = user_repo.get_by_id(current_user.user_id)
-    
+    if not user:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="User account associated with this token was not found.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
     return UserProfileResponse(
-        user_id=current_user.user_id,
-        email=current_user.email,
-        username=current_user.username,
-        name=user.full_name if user else current_user.email.split("@")[0].title(),
-        role=current_user.role,
+        user_id=user.id,
+        email=user.email,
+        username=user.username,
+        name=user.full_name,
+        role=user.role,
         permissions=list(current_user.permissions),
-        is_active=user.is_active if user else True,
-        created_at=user.created_at.isoformat() if user and user.created_at else None,
-        last_login_at=user.last_login_at.isoformat() if user and user.last_login_at else None,
+        is_active=user.is_active,
+        created_at=user.created_at.isoformat() if user.created_at else None,
+        last_login_at=user.last_login_at.isoformat() if user.last_login_at else None,
     )

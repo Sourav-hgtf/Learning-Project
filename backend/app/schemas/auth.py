@@ -13,6 +13,13 @@ class RefreshTokenRequest(BaseModel):
     refresh_token: str = Field(..., description="Valid refresh token")
 
 
+class LogoutRequest(BaseModel):
+    refresh_token: Optional[str] = Field(
+        default=None,
+        description="Optional refresh token to explicitly revoke on logout",
+    )
+
+
 class TokenResponse(BaseModel):
     access_token: str
     refresh_token: str

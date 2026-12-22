@@ -12,10 +12,10 @@
     "synthetic_latest": {
       "name": "synthetic_latest",
       "source": "synthetic",
-      "path": "/Users/souravranjansamal/Downloads/Learning Project/data/raw/customer_usage_raw.parquet",
-      "sha256": "d1652002e8924929e445375675c53122e8531bc773d16b9a81c7df3c603c6cd1",
+      "path": "/Users/souravranjansamal/Documents/Learning Project/data/raw/customer_usage_raw.parquet",
+      "sha256": "007ea26339ac9cf84a6b32358ae674f1e59ada6009d312ff1858c0408a4306ad",
       "row_count": 1500,
-      "registered_at": "2026-09-01T16:27:51.503757+00:00",
+      "registered_at": "2026-12-22T15:37:01.733839+00:00",
       "notes": "Auto-generated synthetic telecom dataset"
     },
     "cell2cell_tmpzqci2fqf": {
@@ -242,6 +242,24 @@
       "row_count": 500,
       "registered_at": "2026-09-01T16:27:51.555294+00:00",
       "notes": "Cell2Cell Kaggle dataset. Raw file: tmp_3yqwsb3.csv"
+    },
+    "cell2cell_tmp2mgsfdbs": {
+      "name": "cell2cell_tmp2mgsfdbs",
+      "source": "kaggle",
+      "path": "/private/var/folders/rk/hmwcksgn2wgfgmwh94xn78600000gn/T/tmp2mgsfdbs.csv",
+      "sha256": "cf289753d16ddf3b5acbd419678f6905a50f8a1b82b0774e75181b4d1477bc56",
+      "row_count": 200,
+      "registered_at": "2026-12-22T15:37:01.516225+00:00",
+      "notes": "Cell2Cell Kaggle dataset. Raw file: tmp2mgsfdbs.csv"
+    },
+    "cell2cell_tmp0j57s_xx": {
+      "name": "cell2cell_tmp0j57s_xx",
+      "source": "kaggle",
+      "path": "/private/var/folders/rk/hmwcksgn2wgfgmwh94xn78600000gn/T/tmp0j57s_xx.csv",
+      "sha256": "90fba01627cdb7f81f826b224f74df10c2e17a46e377a93c52d267e4c14bc6fd",
+      "row_count": 500,
+      "registered_at": "2026-12-22T15:37:01.759055+00:00",
+      "notes": "Cell2Cell Kaggle dataset. Raw file: tmp0j57s_xx.csv"
     }
   }
 }

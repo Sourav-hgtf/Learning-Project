@@ -1,7 +1,7 @@
 """User ORM Model (TASK 17 - Production Authentication & RBAC)."""
 
 from datetime import datetime, timezone
-from sqlalchemy import Boolean, Column, DateTime, Integer, String
+from sqlalchemy import Boolean, Column, DateTime, ForeignKey, Integer, String
 from backend.app.db.base import Base
 
 
@@ -28,5 +28,41 @@ class User(Base):
         # If locked_until is naive or timezone-aware, compare accurately
         now = datetime.now(timezone.utc)
         if self.locked_until.tzinfo is None:
-            return self.locked_until > datetime.now(timezone.utc).replace(tzinfo=None)
+            return self.locked_until > now.replace(tzinfo=None)
         return self.locked_until > now
+
+
+class UserSession(Base):
+    """Server-side authenticated session for refresh-token rotation and revocation."""
+
+    __tablename__ = "user_sessions"
+
+    id = Column(String(64), primary_key=True, index=True)
+    user_id = Column(
+        String(64),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    refresh_token_hash = Column(String(64), unique=True, nullable=False, index=True)
+    expires_at = Column(DateTime(timezone=True), nullable=False, index=True)
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
+    updated_at = Column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+        onupdate=lambda: datetime.now(timezone.utc),
+        nullable=False,
+    )
+    revoked_at = Column(DateTime(timezone=True), nullable=True, index=True)
+    revocation_reason = Column(String(64), nullable=True)
+
+    def is_revoked(self) -> bool:
+        """Return True if this session has been revoked."""
+        return self.revoked_at is not None
+
+    def is_expired(self) -> bool:
+        """Return True if this session's refresh token expiration has passed."""
+        now = datetime.now(timezone.utc)
+        if self.expires_at.tzinfo is None:
+            return self.expires_at <= now.replace(tzinfo=None)
+        return self.expires_at <= now

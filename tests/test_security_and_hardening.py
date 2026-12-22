@@ -24,13 +24,13 @@ client = TestClient(app)
 
 @pytest.fixture
 def admin_headers():
-    token = create_access_token(subject={"sub": "usr-admin", "email": "admin@telecom.com", "role": "Admin"})
+    token = create_access_token(subject={"sub": "usr-admin-001", "email": "samalsouravranjan@gmail.com", "role": "Admin"})
     return {"Authorization": f"Bearer {token}"}
 
 
 @pytest.fixture
 def analyst_headers():
-    token = create_access_token(subject={"sub": "usr-analyst", "email": "analyst@telecom.com", "role": "Analyst"})
+    token = create_access_token(subject={"sub": "usr-analyst-003", "email": "analyst@telecom.com", "role": "Analyst"})
     return {"Authorization": f"Bearer {token}"}
 
 

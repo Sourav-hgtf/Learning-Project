@@ -12,7 +12,6 @@ from typing import Callable, Optional, Set
 from fastapi import Depends, Header, HTTPException, status
 from sqlalchemy.orm import Session
 
-from backend.app.core.config import settings
 from backend.app.core.security import decode_access_token
 from backend.app.db.session import get_db
 from backend.app.db.repositories.user_repo import UserRepository
@@ -132,13 +131,22 @@ ROLE_PERMISSIONS: dict[str, set[str]] = {
 
 
 class UserContext:
-    def __init__(self, user_id: str, email: str, username: str, role: str, permissions: Optional[Set[str]] = None):
+    def __init__(
+        self,
+        user_id: str,
+        email: str,
+        username: str,
+        role: str,
+        permissions: Optional[Set[str]] = None,
+        session_id: Optional[str] = None,
+    ):
         self.user_id = user_id
         self.email = email
         self.username = username
         self.role = role
-        # Normalize role permissions
-        self.permissions = permissions if permissions is not None else ROLE_PERMISSIONS.get(role, set())
+        self.session_id = session_id
+        # Normalize role permissions with a defensive copy
+        self.permissions = set(permissions) if permissions is not None else set(ROLE_PERMISSIONS.get(role, set()))
 
     def has_permission(self, permission: str) -> bool:
         if self.role == ROLE_ADMIN:
@@ -150,7 +158,7 @@ def get_current_user(
     authorization: str | None = Header(None),
     db: Session = Depends(get_db),
 ) -> UserContext:
-    """Strictly authenticate caller via Bearer JWT and validate status in DB."""
+    """Strictly authenticate caller via Bearer JWT and validate user & session status in DB."""
     if not authorization:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -177,7 +185,7 @@ def get_current_user(
         )
 
     user_id = payload.get("sub")
-    if not user_id:
+    if not isinstance(user_id, str) or not user_id.strip():
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Malformed token: missing subject claim.",
@@ -187,24 +195,11 @@ def get_current_user(
     user_repo = UserRepository(db)
     user = user_repo.get_by_id(user_id)
     if not user:
-        # Check by email fallback if user_id was an email
-        user = user_repo.get_by_email(str(payload.get("email", "")))
-        if not user:
-            if settings.APP_ENV != "production" and payload.get("role"):
-                role = payload.get("role", ROLE_VIEWER)
-                email = str(payload.get("email", f"{user_id}@telecom.com"))
-                return UserContext(
-                    user_id=user_id,
-                    email=email,
-                    username=user_id,
-                    role=role,
-                    permissions=ROLE_PERMISSIONS.get(role, set()),
-                )
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="User account associated with this token was not found.",
-                headers={"WWW-Authenticate": "Bearer"},
-            )
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="User account associated with this token was not found.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
 
     if not user.is_active:
         raise HTTPException(
@@ -218,9 +213,30 @@ def get_current_user(
             detail="User account is temporarily locked due to multiple failed login attempts.",
         )
 
-    # Trust the authoritative role from the database, not client manipulation
+    session_id = payload.get("sid")
+    if session_id is not None:
+        if not isinstance(session_id, str) or not session_id.strip():
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Malformed token: invalid session identifier.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        session = user_repo.get_session_by_id(session_id)
+        if (
+            not session
+            or session.user_id != user.id
+            or session.is_revoked()
+            or session.is_expired()
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Authentication session has been revoked or is invalid.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+
+    # Trust the authoritative role and permissions from the database, never token or client claims
     role = user.role
-    permissions = ROLE_PERMISSIONS.get(role, set())
+    permissions = set(ROLE_PERMISSIONS.get(role, set()))
 
     return UserContext(
         user_id=user.id,
@@ -228,6 +244,7 @@ def get_current_user(
         username=user.username,
         role=role,
         permissions=permissions,
+        session_id=session_id,
     )
 
 
