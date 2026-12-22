@@ -209,15 +209,17 @@ def _compute_customer_prediction(customer_id: str, request_id: str | None = None
         rec_data = json.loads(row.recommendation_json) if row.recommendation_json else {}
         rec_action = rec_data.get("action_name", "Standard Retention Engagement")
 
-        from ml_engine.registry.model_registry import ModelRegistry
+        from ml_engine.registry.model_registry import ModelNotFoundError, ModelRegistry, RegistryCorruptedError
         registry = ModelRegistry()
         try:
             active_m_info = registry.get_active_model_info()
-            active_model_name = active_m_info.get("model_name", "Candidate_RandomForest")
-            active_model_version = active_m_info.get("version", "v1.0.0")
-        except Exception:
-            active_model_name = "Candidate_RandomForest"
-            active_model_version = "v1.0.0"
+            active_model_name = active_m_info["model_name"]
+            active_model_version = active_m_info["version"]
+        except (ModelNotFoundError, RegistryCorruptedError, KeyError) as exc:
+            raise HTTPException(
+                status_code=503,
+                detail=f"Active production model metadata is unavailable: {exc}",
+            )
 
         pred_id = f"pred-{uuid.uuid4().hex[:12]}"
 

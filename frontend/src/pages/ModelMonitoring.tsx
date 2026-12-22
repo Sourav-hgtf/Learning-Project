@@ -141,6 +141,10 @@ export const ModelMonitoring: React.FC<ModelMonitoringProps> = ({ currentRole })
   const b = perfData.baseline;
   const cm = perfData.confusion_matrix;
   const d = perfData.deltas;
+  const predStats = perfData.prediction_statistics;
+  const offlineEval = perfData.offline_evaluation;
+  const fmtPct = (v: number | null | undefined, digits = 1) =>
+    v != null ? `${(v * 100).toFixed(digits)}%` : 'Not evaluated';
 
   return (
     <div className="p-8 space-y-8 max-w-7xl mx-auto">
@@ -236,27 +240,27 @@ export const ModelMonitoring: React.FC<ModelMonitoringProps> = ({ currentRole })
             </div>
 
             <div className="dark-card p-5 space-y-2 border-[#272B36]">
-              <span className="text-xs font-semibold text-gray-400">Precision Score</span>
-              <div className="text-2xl font-extrabold text-white">{m?.precision != null ? (m.precision * 100).toFixed(1) + '%' : 'N/A'}</div>
-              <span className="text-[10px] text-gray-500">Baseline: {b?.precision != null ? (b.precision * 100).toFixed(1) + '%' : 'N/A'}</span>
+              <span className="text-xs font-semibold text-gray-400">Precision (Prod)</span>
+              <div className="text-2xl font-extrabold text-white">{fmtPct(m?.precision)}</div>
+              <span className="text-[10px] text-gray-500">Offline Baseline: {fmtPct(b?.precision)}</span>
             </div>
 
             <div className="dark-card p-5 space-y-2 border-[#272B36]">
-              <span className="text-xs font-semibold text-gray-400">Recall Score</span>
-              <div className="text-2xl font-extrabold text-emerald-400">{m?.recall != null ? (m.recall * 100).toFixed(1) + '%' : 'N/A'}</div>
-              <span className="text-[10px] text-gray-500">Baseline: {b?.recall != null ? (b.recall * 100).toFixed(1) + '%' : 'N/A'}</span>
+              <span className="text-xs font-semibold text-gray-400">Recall (Prod)</span>
+              <div className="text-2xl font-extrabold text-emerald-400">{fmtPct(m?.recall)}</div>
+              <span className="text-[10px] text-gray-500">Offline Baseline: {fmtPct(b?.recall)}</span>
             </div>
 
             <div className="dark-card p-5 space-y-2 border-[#272B36]">
-              <span className="text-xs font-semibold text-gray-400">F1 Score</span>
-              <div className="text-2xl font-extrabold text-[#F5A623]">{m?.f1 != null ? (m.f1 * 100).toFixed(1) + '%' : 'N/A'}</div>
-              <span className="text-[10px] text-gray-500">Baseline: {b?.f1 != null ? (b.f1 * 100).toFixed(1) + '%' : 'N/A'}</span>
+              <span className="text-xs font-semibold text-gray-400">F1 Score (Prod)</span>
+              <div className="text-2xl font-extrabold text-[#F5A623]">{fmtPct(m?.f1)}</div>
+              <span className="text-[10px] text-gray-500">Offline Baseline: {fmtPct(b?.f1)}</span>
             </div>
 
             <div className="dark-card p-5 space-y-2 border-[#272B36]">
-              <span className="text-xs font-semibold text-gray-400">ROC-AUC Score</span>
-              <div className="text-2xl font-extrabold text-blue-400">{m?.roc_auc != null ? (m.roc_auc * 100).toFixed(1) + '%' : 'N/A'}</div>
-              <span className="text-[10px] text-gray-500">Baseline: {b?.roc_auc != null ? (b.roc_auc * 100).toFixed(1) + '%' : 'N/A'}</span>
+              <span className="text-xs font-semibold text-gray-400">ROC-AUC (Prod)</span>
+              <div className="text-2xl font-extrabold text-blue-400">{fmtPct(m?.roc_auc)}</div>
+              <span className="text-[10px] text-gray-500">Offline Baseline: {fmtPct(b?.roc_auc)}</span>
             </div>
 
             <div className="dark-card p-5 space-y-2 border-[#272B36]">
@@ -273,8 +277,19 @@ export const ModelMonitoring: React.FC<ModelMonitoringProps> = ({ currentRole })
               <h3 className="text-sm font-bold text-white uppercase tracking-wider">Performance Recommendation</h3>
             </div>
             <p className="text-xs text-gray-300 font-medium">{perfData.recommended_action}</p>
-            <div className="text-[11px] text-gray-500 pt-2 border-t border-[#272B36] flex items-center justify-between">
-              <span>Evaluated Record Sample: <strong className="font-mono text-gray-300">{perfData.sample_count} subscribers</strong></span>
+            <div className="text-[11px] text-gray-500 pt-2 border-t border-[#272B36] flex flex-wrap items-center justify-between gap-2">
+              <span>
+                Active Model: <strong className="font-mono text-gray-300">{perfData.model_name ?? 'Unavailable'}</strong>{' '}
+                (<strong className="font-mono text-[#F5A623]">{perfData.model_version ?? 'Unavailable'}</strong>) |{' '}
+                Ground-Truth Sample: <strong className="font-mono text-gray-300">{perfData.sample_count} subscribers</strong>
+                {predStats ? (
+                  <>
+                    {' '}| Production Scored: <strong className="font-mono text-gray-300">{predStats.total_scored_subscribers}</strong>
+                    {predStats.predicted_churn_rate_pct != null ? ` (${predStats.predicted_churn_rate_pct}% predicted churn)` : ''}
+                  </>
+                ) : null}
+                {offlineEval ? ` | Offline Status: ${offlineEval.evaluation_status}` : ''}
+              </span>
               <span>{new Date(perfData.timestamp).toLocaleString()}</span>
             </div>
           </div>
@@ -337,23 +352,23 @@ export const ModelMonitoring: React.FC<ModelMonitoringProps> = ({ currentRole })
                   </thead>
                   <tbody className="divide-y divide-[#272B36]">
                     {[
-                      { name: 'Precision', base: b.precision, curr: m?.precision, delta: d?.precision_delta },
-                      { name: 'Recall', base: b.recall, curr: m?.recall, delta: d?.recall_delta },
-                      { name: 'F1 Score', base: b.f1, curr: m?.f1, delta: d?.f1_delta },
-                      { name: 'ROC-AUC', base: b.roc_auc, curr: m?.roc_auc, delta: d?.roc_auc_delta },
-                      { name: 'PR-AUC', base: b.pr_auc, curr: m?.pr_auc, delta: d?.pr_auc_delta },
+                      { name: 'Precision', base: b?.precision, curr: m?.precision, delta: d?.precision_delta },
+                      { name: 'Recall', base: b?.recall, curr: m?.recall, delta: d?.recall_delta },
+                      { name: 'F1 Score', base: b?.f1, curr: m?.f1, delta: d?.f1_delta },
+                      { name: 'ROC-AUC', base: b?.roc_auc, curr: m?.roc_auc, delta: d?.roc_auc_delta },
+                      { name: 'PR-AUC', base: b?.pr_auc, curr: m?.pr_auc, delta: d?.pr_auc_delta },
                     ].map((row) => (
                       <tr key={row.name}>
                         <td className="p-3 font-semibold text-white">{row.name}</td>
-                        <td className="p-3 font-mono text-gray-400">{(row.base * 100).toFixed(2)}%</td>
-                        <td className="p-3 font-mono text-white">{row.curr ? (row.curr * 100).toFixed(2) + '%' : 'N/A'}</td>
+                        <td className="p-3 font-mono text-gray-400">{fmtPct(row.base, 2)}</td>
+                        <td className="p-3 font-mono text-white">{fmtPct(row.curr, 2)}</td>
                         <td className="p-3 font-mono font-bold">
-                          {row.delta !== undefined ? (
+                          {row.delta != null ? (
                             <span className={row.delta >= 0 ? 'text-emerald-400' : 'text-red-400'}>
                               {row.delta >= 0 ? `+${(row.delta * 100).toFixed(2)}%` : `${(row.delta * 100).toFixed(2)}%`}
                             </span>
                           ) : (
-                            'N/A'
+                            'Not evaluated'
                           )}
                         </td>
                       </tr>
@@ -394,10 +409,10 @@ export const ModelMonitoring: React.FC<ModelMonitoringProps> = ({ currentRole })
                       <td className="p-3">
                         <StatusBadge status={h.status} size="sm" />
                       </td>
-                      <td className="p-3 font-mono text-gray-300">{(h.precision * 100).toFixed(1)}%</td>
-                      <td className="p-3 font-mono text-gray-300">{(h.recall * 100).toFixed(1)}%</td>
-                      <td className="p-3 font-mono font-bold text-white">{(h.f1 * 100).toFixed(1)}%</td>
-                      <td className="p-3 font-mono text-blue-400">{(h.roc_auc * 100).toFixed(1)}%</td>
+                      <td className="p-3 font-mono text-gray-300">{fmtPct(h.precision)}</td>
+                      <td className="p-3 font-mono text-gray-300">{fmtPct(h.recall)}</td>
+                      <td className="p-3 font-mono font-bold text-white">{fmtPct(h.f1)}</td>
+                      <td className="p-3 font-mono text-blue-400">{fmtPct(h.roc_auc)}</td>
                     </tr>
                   ))}
                 </tbody>
@@ -441,9 +456,9 @@ export const ModelMonitoring: React.FC<ModelMonitoringProps> = ({ currentRole })
 
             <div className="dark-card p-5 space-y-2 border-[#272B36]">
               <span className="text-xs font-semibold text-gray-400">Active Model Version</span>
-              <div className="text-sm font-mono font-bold text-white truncate">{driftData.model_version}</div>
-              <span className="text-[10px] text-emerald-400 flex items-center mt-1">
-                <ShieldCheck className="w-3 h-3 mr-1" /> Verified SHA-256
+              <div className="text-sm font-mono font-bold text-white truncate">{driftData.model_version ?? 'Unavailable'}</div>
+              <span className={`text-[10px] flex items-center mt-1 ${activeModelData?.integrity_verified ? 'text-emerald-400' : 'text-amber-400'}`}>
+                <ShieldCheck className="w-3 h-3 mr-1" /> {activeModelData?.integrity_verified ? 'Verified SHA-256' : 'Integrity Unverified'}
               </span>
             </div>
           </div>

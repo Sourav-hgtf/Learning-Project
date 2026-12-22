@@ -99,14 +99,25 @@ class DriftDetector:
 
     def run_drift_analysis(
         self,
-        model_name: str = "Candidate_RandomForest",
-        model_version: str = "v1788203728",
+        model_name: str | None = None,
+        model_version: str | None = None,
     ) -> dict[str, Any]:
         """Perform statistical feature drift analysis between baseline customer scores and production inference records."""
         from backend.app.db.session import SessionLocal
         from backend.app.db.models.customer import CustomerScore
         from backend.app.db.models.prediction import PredictionHistory
         from backend.app.db.models.monitoring import MonitoringHistory
+        from ml_engine.registry.model_registry import ModelNotFoundError, ModelRegistry, RegistryCorruptedError
+
+        if not model_name or not model_version:
+            registry = ModelRegistry()
+            try:
+                active_info = registry.get_active_model_info()
+                model_name = model_name or active_info.get("model_name")
+                model_version = model_version or active_info.get("version")
+            except (ModelNotFoundError, RegistryCorruptedError):
+                model_name = model_name or None
+                model_version = model_version or None
 
         session = SessionLocal()
         try:
@@ -261,26 +272,27 @@ class DriftDetector:
             "features": feature_reports,
         }
 
-        # Persist to database history log safely with SQLAlchemy
-        session = SessionLocal()
-        try:
-            hist_entry = MonitoringHistory(
-                monitoring_id=monitoring_id,
-                timestamp=now_str,
-                model_name=model_name,
-                model_version=model_version,
-                overall_status=overall_status,
-                overall_score=overall_score,
-                features_checked=len(feature_reports),
-                features_drifted=drifted_count,
-                report_json=json.dumps(result),
-            )
-            session.merge(hist_entry)
-            session.commit()
-        except Exception:
-            session.rollback()
-        finally:
-            session.close()
+        # Persist to database history log safely with SQLAlchemy when model metadata is known
+        if model_name and model_version:
+            session = SessionLocal()
+            try:
+                hist_entry = MonitoringHistory(
+                    monitoring_id=monitoring_id,
+                    timestamp=now_str,
+                    model_name=model_name,
+                    model_version=model_version,
+                    overall_status=overall_status,
+                    overall_score=overall_score,
+                    features_checked=len(feature_reports),
+                    features_drifted=drifted_count,
+                    report_json=json.dumps(result),
+                )
+                session.merge(hist_entry)
+                session.commit()
+            except Exception:
+                session.rollback()
+            finally:
+                session.close()
 
         return result
 

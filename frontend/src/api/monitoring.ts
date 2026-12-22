@@ -3,22 +3,25 @@ import { ModelMetricsResponse } from '../types';
 
 export interface ActiveModelInfo {
   status: string;
+  model_ready?: boolean;
   model_name: string;
   model_version: string;
-  registered_at: string;
+  registered_at: string | null;
   model_status: string;
+  evaluation_status?: 'EVALUATED' | 'NOT_EVALUATED' | string;
+  evaluation_run_id?: string | null;
   metrics: {
-    precision: number;
-    recall: number;
-    f1: number;
-    roc_auc: number;
-    pr_auc: number;
-  };
+    precision?: number | null;
+    recall?: number | null;
+    f1?: number | null;
+    roc_auc?: number | null;
+    pr_auc?: number | null;
+  } | null;
   feature_count: number;
   hyperparameters: Record<string, any>;
-  sha256: string;
+  sha256: string | null;
   integrity_verified: boolean;
-  threshold: number;
+  threshold: number | null;
 }
 
 export interface FeatureDriftDetail {
@@ -79,50 +82,82 @@ export interface MonitoringHistoryItem {
 }
 
 export interface PerformanceMetrics {
-  accuracy: number;
-  precision: number;
-  recall: number;
-  f1: number;
-  roc_auc: number;
-  pr_auc: number;
+  accuracy: number | null;
+  precision: number | null;
+  recall: number | null;
+  f1: number | null;
+  roc_auc: number | null;
+  pr_auc: number | null;
+  log_loss?: number | null;
+}
+
+export interface OfflineEvaluationSummary {
+  model_name: string | null;
+  model_version: string | null;
+  evaluation_run_id: string | null;
+  registered_at: string | null;
+  evaluation_status: 'EVALUATED' | 'NOT_EVALUATED' | string;
+  precision: number | null;
+  recall: number | null;
+  f1: number | null;
+  roc_auc: number | null;
+  pr_auc: number | null;
   confusion_matrix: {
     tn: number;
     fp: number;
     fn: number;
     tp: number;
-  };
+  } | null;
+}
+
+export interface PredictionStatistics {
+  total_scored_subscribers: number;
+  predicted_churn_rate_pct: number | null;
+  probability_distribution: {
+    min: number;
+    max: number;
+    mean: number;
+    median: number;
+    std: number;
+  } | null;
+  threshold: number;
 }
 
 export interface PerformanceMonitoringResponse {
   performance_id: string;
   status: 'HEALTHY' | 'WARNING' | 'CRITICAL' | 'UNAVAILABLE';
-  model_name: string;
-  model_version: string;
+  evaluation_status?: 'EVALUATED' | 'NOT_EVALUATED' | string;
+  registry_status?: string;
+  integrity_verified?: boolean;
+  model_name: string | null;
+  model_version: string | null;
   threshold: number;
   timestamp: string;
   ground_truth_available: boolean;
   sample_count: number;
+  offline_evaluation?: OfflineEvaluationSummary | null;
+  prediction_statistics?: PredictionStatistics | null;
   metrics: PerformanceMetrics | null;
   baseline: {
-    precision: number;
-    recall: number;
-    f1: number;
-    roc_auc: number;
-    pr_auc: number;
-  };
+    precision: number | null;
+    recall: number | null;
+    f1: number | null;
+    roc_auc: number | null;
+    pr_auc: number | null;
+  } | null;
   deltas?: {
-    precision_delta: number;
-    recall_delta: number;
-    f1_delta: number;
-    roc_auc_delta: number;
-    pr_auc_delta: number;
-  };
+    precision_delta?: number | null;
+    recall_delta?: number | null;
+    f1_delta?: number | null;
+    roc_auc_delta?: number | null;
+    pr_auc_delta?: number | null;
+  } | null;
   confusion_matrix?: {
     tn: number;
     fp: number;
     fn: number;
     tp: number;
-  };
+  } | null;
   churn_rate_analysis?: {
     actual_churn_rate_pct: number;
     predicted_churn_rate_pct: number;
@@ -134,7 +169,7 @@ export interface PerformanceMonitoringResponse {
     mean: number;
     median: number;
     std: number;
-  };
+  } | null;
   alerts: MonitoringAlert[];
   recommended_action: string;
 }
@@ -145,11 +180,11 @@ export interface PerformanceHistoryItem {
   model_name: string;
   model_version: string;
   status: string;
-  precision: number;
-  recall: number;
-  f1: number;
-  roc_auc: number;
-  pr_auc: number;
+  precision: number | null;
+  recall: number | null;
+  f1: number | null;
+  roc_auc: number | null;
+  pr_auc: number | null;
 }
 
 // Data Quality Interfaces (TASK 11)

@@ -79,13 +79,27 @@ export const Dashboard: React.FC = () => {
 
         <div className="bg-surface border border-border rounded-xl p-6 shadow-lg">
           <div className="flex items-center justify-between">
-            <span className="text-xs font-semibold uppercase tracking-wider text-gray-400">Model Health Badge</span>
-            <CheckCircle2 className="w-5 h-5 text-emerald-400" />
+            <span className="text-xs font-semibold uppercase tracking-wider text-gray-400">Model Registry Status</span>
+            <CheckCircle2 className={`w-5 h-5 ${metricsData?.integrity_verified ? 'text-emerald-400' : 'text-amber-400'}`} />
           </div>
-          <div className="text-lg font-bold text-white mt-3">
-            Recall: <span className="text-emerald-400">80.0%</span> ✅
-          </div>
-          <div className="text-xs text-gray-400 mt-2">PR-AUC: 0.68 • Version: {metricsData?.current_model_version || 'v1.0.0'}</div>
+          {(() => {
+            const activeRun =
+              metricsData?.offline_evaluation ??
+              metricsData?.history?.find((h) => h.version === metricsData?.current_model_version);
+            const recallText = activeRun?.recall != null ? `${(activeRun.recall * 100).toFixed(1)}%` : 'Not evaluated';
+            const prAucText = activeRun?.pr_auc != null ? activeRun.pr_auc.toFixed(4) : 'Not evaluated';
+            const versionText = metricsData?.current_model_version ?? 'Unavailable';
+            return (
+              <>
+                <div className="text-lg font-bold text-white mt-3">
+                  Offline Recall: <span className={activeRun?.recall != null ? 'text-emerald-400' : 'text-gray-400'}>{recallText}</span>
+                </div>
+                <div className="text-xs text-gray-400 mt-2">
+                  Offline PR-AUC: {prAucText} • Version: {versionText}
+                </div>
+              </>
+            );
+          })()}
         </div>
       </div>
 

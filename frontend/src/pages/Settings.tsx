@@ -1,9 +1,18 @@
 import React, { useState } from 'react';
-import { Settings as SettingsIcon, Shield, Sliders, Bell, Cpu, Palette, CheckCircle2 } from 'lucide-react';
+import { useQuery } from '@tanstack/react-query';
+import { Settings as SettingsIcon, CheckCircle2 } from 'lucide-react';
+import { getActiveModelInfo } from '../api/monitoring';
 
 export const Settings: React.FC = () => {
   const [activeTab, setActiveTab] = useState<'General' | 'Business Rules' | 'Model Config' | 'Notifications' | 'Appearance'>('General');
   const [saved, setSaved] = useState(false);
+
+  const { data: activeModel, isLoading: loadingModel, isError: modelError } = useQuery({
+    queryKey: ['active-model-info'],
+    queryFn: getActiveModelInfo,
+    enabled: activeTab === 'Model Config',
+    retry: false,
+  });
 
   // Business Rules state loaded dynamically
   const [rules, setRules] = useState({
@@ -128,9 +137,23 @@ export const Settings: React.FC = () => {
           <div className="space-y-4 text-xs">
             <h2 className="text-sm font-bold text-white uppercase tracking-wider">Production Model Configuration</h2>
             <div className="bg-surfaceElevated p-4 rounded-lg border border-border space-y-2">
-              <span className="text-gray-400 font-semibold block">Active Promoted Classifier</span>
-              <p className="font-mono text-primary font-bold text-sm">Candidate_RandomForest (v1788203728)</p>
-              <p className="text-gray-400 text-[11px]">Validation Target Recall: 1.0000 | ROC-AUC: 0.9432</p>
+              <span className="text-gray-400 font-semibold block">Active Promoted Classifier (Authoritative Registry)</span>
+              {loadingModel ? (
+                <p className="text-gray-400">Loading active model metadata from registry...</p>
+              ) : modelError || !activeModel ? (
+                <p className="text-amber-400 font-semibold">Active model metadata unavailable in registry.</p>
+              ) : (
+                <>
+                  <p className="font-mono text-primary font-bold text-sm">
+                    {activeModel.model_name} ({activeModel.model_version})
+                  </p>
+                  <p className="text-gray-400 text-[11px]">
+                    Offline Recall: {activeModel.metrics?.recall != null ? activeModel.metrics.recall.toFixed(4) : 'Not evaluated'} |{' '}
+                    Offline ROC-AUC: {activeModel.metrics?.roc_auc != null ? activeModel.metrics.roc_auc.toFixed(4) : 'Not evaluated'} |{' '}
+                    Integrity: {activeModel.integrity_verified ? 'Verified' : 'Unverified'}
+                  </p>
+                </>
+              )}
             </div>
           </div>
         )}

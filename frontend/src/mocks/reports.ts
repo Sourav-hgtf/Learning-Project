@@ -23,7 +23,7 @@ export const mockReportItems: ReportItem[] = [
     id: 'rep-103',
     title: 'ML Model Performance & Feature Drift Report',
     category: 'Model',
-    description: 'Technical evaluation metrics (Precision, Recall, ROC-AUC) and feature drift diagnostics for Candidate_RandomForest.',
+    description: 'Technical evaluation metrics (Precision, Recall, ROC-AUC) and feature drift diagnostics for the active promoted model.',
     last_generated: '2026-08-31 01:00 PM',
     file_format: 'CSV',
     size: '1.1 MB',

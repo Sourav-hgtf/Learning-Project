@@ -84,19 +84,25 @@ export interface MetricRun {
   model_name: string;
   registered_at: string;
   status: string;
-  precision: number;
-  recall: number;
-  f1: number;
-  roc_auc: number;
-  pr_auc: number;
-  confusion_matrix: ConfusionMatrixData;
+  evaluation_status?: 'EVALUATED' | 'NOT_EVALUATED' | string;
+  evaluation_run_id?: string | null;
+  integrity_verified?: boolean;
+  precision: number | null;
+  recall: number | null;
+  f1: number | null;
+  roc_auc: number | null;
+  pr_auc: number | null;
+  confusion_matrix: ConfusionMatrixData | null;
 }
 
 export interface ModelMetricsResponse {
-  current_model_version: string;
-  promoted_model_name: string;
-  history: any[];
-  drift_report: any[];
+  current_model_version: string | null;
+  promoted_model_name: string | null;
+  registry_status?: string;
+  integrity_verified?: boolean;
+  offline_evaluation?: MetricRun | null;
+  history: MetricRun[];
+  drift_report: FeatureDriftItem[];
 }
 
 export interface ROIDetails {

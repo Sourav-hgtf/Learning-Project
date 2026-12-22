@@ -1,7 +1,8 @@
+from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Path
 from backend.app.core.audit import log_audit_event
 from backend.app.core.rate_limiter import rate_limit_admin, rate_limit_read
-from backend.app.core.rbac import UserContext, get_current_user, require_roles
+from backend.app.core.rbac import UserContext, require_roles
 from backend.app.schemas.model_metrics import (
     ConfusionMatrixData,
     FeatureDriftItem,
@@ -10,9 +11,56 @@ from backend.app.schemas.model_metrics import (
 )
 from ml_engine.monitoring.drift_detector import DriftDetector
 from ml_engine.monitoring.performance_evaluator import PerformanceEvaluator
-from ml_engine.registry.model_registry import ModelRegistry
+from ml_engine.registry.model_registry import (
+    ModelNotFoundError,
+    ModelRegistry,
+    RegistryCorruptedError,
+)
 
 router = APIRouter()
+
+
+def _extract_metric_value(metrics: dict[str, Any], key: str) -> float | None:
+    val = metrics.get(key)
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        return float(val)
+    return None
+
+
+def _build_metric_run(m: dict[str, Any], integrity_verified: bool) -> MetricRun:
+    raw_metrics = m.get("metrics") if isinstance(m.get("metrics"), dict) else {}
+    precision = _extract_metric_value(raw_metrics, "precision")
+    recall = _extract_metric_value(raw_metrics, "recall")
+    f1 = _extract_metric_value(raw_metrics, "f1")
+    roc_auc = _extract_metric_value(raw_metrics, "roc_auc")
+    pr_auc = _extract_metric_value(raw_metrics, "pr_auc")
+
+    raw_cm = raw_metrics.get("confusion_matrix")
+    cm = None
+    if isinstance(raw_cm, dict) and all(k in raw_cm for k in ("tn", "fp", "fn", "tp")):
+        cm = ConfusionMatrixData(
+            tn=int(raw_cm["tn"]),
+            fp=int(raw_cm["fp"]),
+            fn=int(raw_cm["fn"]),
+            tp=int(raw_cm["tp"]),
+        )
+
+    has_metrics = any(v is not None for v in (precision, recall, f1, roc_auc, pr_auc)) or cm is not None
+    return MetricRun(
+        version=m["version"],
+        model_name=m["model_name"],
+        registered_at=m.get("registered_at", ""),
+        status=m.get("status", "CANDIDATE"),
+        evaluation_status="EVALUATED" if has_metrics else "NOT_EVALUATED",
+        evaluation_run_id=m.get("evaluation_run_id") or m["version"],
+        integrity_verified=integrity_verified,
+        precision=precision,
+        recall=recall,
+        f1=f1,
+        roc_auc=roc_auc,
+        pr_auc=pr_auc,
+        confusion_matrix=cm,
+    )
 
 
 @router.get("/model-info")
@@ -24,22 +72,32 @@ def get_model_registry(
     registry = ModelRegistry()
     try:
         active_info = registry.get_active_model_info()
-        integrity_ok = registry.verify_integrity(active_info["version"])
-        return {
-            "status": "SUCCESS",
-            "model_name": active_info["model_name"],
-            "model_version": active_info["version"],
-            "registered_at": active_info["registered_at"],
-            "model_status": active_info.get("status", "PROMOTED"),
-            "metrics": active_info.get("metrics", {}),
-            "feature_count": len(active_info.get("feature_names", [])),
-            "hyperparameters": active_info.get("hyperparameters", {}),
-            "sha256": active_info.get("sha256", ""),
-            "integrity_verified": integrity_ok,
-            "threshold": 0.50,
-        }
-    except Exception as e:
-        raise HTTPException(status_code=404, detail=f"No active production model found: {str(e)}")
+    except ModelNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=f"No active production model found: {exc}")
+    except RegistryCorruptedError as exc:
+        raise HTTPException(status_code=503, detail=f"Model registry metadata is corrupted: {exc}")
+
+    version = active_info["version"]
+    integrity_ok = registry.verify_integrity(version)
+    metric_run = _build_metric_run(active_info, integrity_verified=integrity_ok)
+    raw_metrics = active_info.get("metrics") if isinstance(active_info.get("metrics"), dict) else {}
+
+    return {
+        "status": "SUCCESS" if integrity_ok else "INTEGRITY_FAILED",
+        "model_ready": integrity_ok,
+        "model_name": active_info["model_name"],
+        "model_version": version,
+        "registered_at": active_info.get("registered_at"),
+        "model_status": active_info.get("status", "PROMOTED"),
+        "evaluation_status": metric_run.evaluation_status,
+        "evaluation_run_id": metric_run.evaluation_run_id,
+        "metrics": raw_metrics if metric_run.evaluation_status == "EVALUATED" else None,
+        "feature_count": len(active_info.get("feature_names", [])),
+        "hyperparameters": active_info.get("hyperparameters", {}),
+        "sha256": active_info.get("sha256") or None,
+        "integrity_verified": integrity_ok,
+        "threshold": active_info.get("threshold", 0.50),
+    }
 
 
 @router.get("/monitoring/status")
@@ -49,11 +107,17 @@ def get_monitoring_status(
 ):
     """GET /api/v1/monitoring/status - Real-time feature drift & statistical model monitoring analysis."""
     registry = ModelRegistry()
-    active_m = registry.get_active_model_info()
+    try:
+        active_m = registry.get_active_model_info()
+    except ModelNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=f"No active production model found: {exc}")
+    except RegistryCorruptedError as exc:
+        raise HTTPException(status_code=503, detail=f"Model registry metadata is corrupted: {exc}")
+
     detector = DriftDetector()
     return detector.run_drift_analysis(
-        model_name=active_m.get("model_name", "Candidate_RandomForest"),
-        model_version=active_m.get("version", "v1788203728"),
+        model_name=active_m["model_name"],
+        model_version=active_m["version"],
     )
 
 
@@ -73,19 +137,27 @@ def trigger_monitoring_run(
 ):
     """POST /api/v1/monitoring/run - Execute immediate data drift calculation and persist run."""
     registry = ModelRegistry()
-    active_m = registry.get_active_model_info()
+    try:
+        active_m = registry.get_active_model_info()
+    except ModelNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=f"No active production model found: {exc}")
+    except RegistryCorruptedError as exc:
+        raise HTTPException(status_code=503, detail=f"Model registry metadata is corrupted: {exc}")
+
+    model_name = active_m["model_name"]
+    model_version = active_m["version"]
     detector = DriftDetector()
     result = detector.run_drift_analysis(
-        model_name=active_m.get("model_name", "Candidate_RandomForest"),
-        model_version=active_m.get("version", "v1788203728"),
+        model_name=model_name,
+        model_version=model_version,
     )
     log_audit_event(
         actor_email=current_user.email,
         actor_role=current_user.role,
         action="MONITORING_RUN",
-        target_resource=f"model:{active_m.get('version', 'v1788203728')}",
+        target_resource=f"model:{model_version}",
         details=f"Executed data drift scan: Status {result['status']}, Score {result['overall_score']}",
-        model_version=active_m.get('version', 'v1788203728'),
+        model_version=model_version,
         event_type="MONITORING_RUN",
         status="SUCCESS",
     )
@@ -120,15 +192,16 @@ def trigger_performance_run(
     """TASK 9: POST /api/v1/monitoring/performance/run - Execute model performance evaluation scan."""
     evaluator = PerformanceEvaluator()
     result = evaluator.evaluate_production_performance(threshold=threshold)
+    m_version = result.get("model_version")
     log_audit_event(
         actor_email=current_user.email,
         actor_role=current_user.role,
         action="PERFORMANCE_EVALUATION",
-        target_resource=f"model:{result.get('model_version', 'v1788203728')}",
+        target_resource=f"model:{m_version or 'unavailable'}",
         details=f"Executed performance evaluation: Status {result['status']}",
-        model_version=result.get('model_version', 'v1788203728'),
+        model_version=m_version,
         event_type="PERFORMANCE_EVALUATION",
-        status="SUCCESS",
+        status="SUCCESS" if result["status"] != "UNAVAILABLE" else "WARNING",
     )
     return {"status": "SUCCESS", "run": result}
 
@@ -137,39 +210,53 @@ def trigger_performance_run(
 def get_model_metrics(
     current_user: UserContext = Depends(require_roles(["Admin", "ModelManager", "Analyst", "RetentionManager", "Operations", "Viewer", "Executive"])),
 ):
-    """TICKET-505 / TASK 8 / TASK 9: GET /api/v1/models/metrics (performance history & dynamic drift indicators)."""
+    """TICKET-505 / TASK 8 / TASK 9: GET /api/v1/models/metrics (authoritative offline evaluation & drift)."""
     registry = ModelRegistry()
-    all_models = registry.list_models()
+    try:
+        all_models = registry.list_models()
+    except RegistryCorruptedError as exc:
+        raise HTTPException(status_code=503, detail=f"Model registry metadata is corrupted: {exc}")
 
-    history = []
-    current_version = "v1.0.0"
-    promoted_name = "Candidate_RandomForest"
+    try:
+        active_info = registry.get_active_model_info()
+    except ModelNotFoundError:
+        active_info = None
+    except RegistryCorruptedError as exc:
+        raise HTTPException(status_code=503, detail=f"Model registry metadata is corrupted: {exc}")
+
+    history: list[MetricRun] = []
+    offline_evaluation: MetricRun | None = None
+    active_version = active_info["version"] if active_info else None
+    active_name = active_info["model_name"] if active_info else None
 
     for m in all_models:
-        metrics = m.get("metrics", {})
-        cm_dict = metrics.get("confusion_matrix", {"tn": 157, "fp": 23, "fn": 0, "tp": 120})
-
-        run_item = MetricRun(
-            version=m["version"],
-            model_name=m["model_name"],
-            registered_at=m["registered_at"],
-            status=m["status"],
-            precision=metrics.get("precision", 0.8392),
-            recall=metrics.get("recall", 1.0),
-            f1=metrics.get("f1", 0.9125),
-            roc_auc=metrics.get("roc_auc", 0.9432),
-            pr_auc=metrics.get("pr_auc", 0.8719),
-            confusion_matrix=ConfusionMatrixData(**cm_dict),
-        )
+        if not isinstance(m, dict) or not m.get("version") or not m.get("model_name"):
+            raise HTTPException(
+                status_code=503,
+                detail="Model registry metadata contains an incomplete or corrupted model entry.",
+            )
+        m_integrity = registry.verify_integrity(m["version"])
+        run_item = _build_metric_run(m, integrity_verified=m_integrity)
         history.append(run_item)
+        if active_version and m["version"] == active_version:
+            offline_evaluation = run_item
 
-        if m.get("status") == "PROMOTED":
-            current_version = m["version"]
-            promoted_name = m["model_name"]
+    if not active_info or not active_version or not active_name:
+        return ModelMetricsResponse(
+            current_model_version=None,
+            promoted_model_name=None,
+            registry_status="NO_ACTIVE_MODEL",
+            integrity_verified=False,
+            offline_evaluation=None,
+            history=history,
+            drift_report=[],
+        )
 
-    # Calculate dynamic feature drift report using real statistical engine
+    integrity_ok = registry.verify_integrity(active_version)
+    registry_status = "HEALTHY" if integrity_ok else "INTEGRITY_FAILED"
+
     detector = DriftDetector()
-    real_drift = detector.run_drift_analysis(model_name=promoted_name, model_version=current_version)
+    real_drift = detector.run_drift_analysis(model_name=active_name, model_version=active_version)
 
     drift_items = []
     for f in real_drift.get("features", []):
@@ -186,8 +273,11 @@ def get_model_metrics(
         )
 
     return ModelMetricsResponse(
-        current_model_version=current_version,
-        promoted_model_name=promoted_name,
+        current_model_version=active_version,
+        promoted_model_name=active_name,
+        registry_status=registry_status,
+        integrity_verified=integrity_ok,
+        offline_evaluation=offline_evaluation,
         history=history,
         drift_report=drift_items,
     )
@@ -216,6 +306,9 @@ def promote_model_version(
             status="SUCCESS",
         )
         return {"status": "SUCCESS", "promoted": promoted_info}
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e))
-
+    except ModelNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except RegistryCorruptedError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
