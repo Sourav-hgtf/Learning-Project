@@ -6,7 +6,8 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "test": "node --import ./tests/ts-loader.mjs --test tests/*.test.ts"
   },
   "dependencies": {
     "@tanstack/react-query": "^5.28.0",

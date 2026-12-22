@@ -1,4 +1,14 @@
-const API_BASE = ((import.meta.env.VITE_API_URL as string) || '').replace(/\/$/, '') + '/api/v1';
+export class ApiError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+  }
+}
+
+const rawApiUrl = (typeof import.meta !== 'undefined' && (import.meta as any).env?.VITE_API_URL) || '';
+const API_BASE = String(rawApiUrl).replace(/\/$/, '') + '/api/v1';
 
 export async function fetchApi<T>(endpoint: string, options: RequestInit = {}): Promise<T> {
   const rawToken = localStorage.getItem('auth_token');
@@ -16,7 +26,12 @@ export async function fetchApi<T>(endpoint: string, options: RequestInit = {}): 
     });
 
     if (!response.ok) {
-      if (response.status === 401 && !endpoint.includes('/auth/login')) {
+      if (
+        response.status === 401 &&
+        !endpoint.includes('/auth/login') &&
+        !endpoint.includes('/auth/refresh') &&
+        !endpoint.includes('/auth/me')
+      ) {
         // Clear invalid or expired session tokens
         localStorage.removeItem('auth_token');
         localStorage.removeItem('refresh_token');
@@ -25,11 +40,16 @@ export async function fetchApi<T>(endpoint: string, options: RequestInit = {}): 
       }
 
       const errorData = await response.json().catch(() => ({}));
-      const message =
+      const detailMessage =
         typeof errorData.detail === 'string'
           ? errorData.detail
-          : errorData.error?.message || `API error: ${response.status}`;
-      throw new Error(message);
+          : errorData.detail && typeof errorData.detail === 'object' && typeof errorData.detail.message === 'string'
+          ? errorData.detail.message
+          : Array.isArray(errorData.detail)
+          ? errorData.detail.map((item: any) => item?.msg || String(item)).join('; ')
+          : null;
+      const message = detailMessage || errorData.error?.message || `API error: ${response.status}`;
+      throw new ApiError(message, response.status);
     }
 
     return await response.json();

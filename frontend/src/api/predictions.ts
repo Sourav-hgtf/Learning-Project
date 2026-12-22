@@ -33,6 +33,8 @@ export interface ChurnPredictionResult {
   decision_reason?: string;
   model_name: string;
   model_version: string;
+  scoring_run_id?: string | null;
+  prediction_source?: string;
   prediction_timestamp: string;
   top_features: FeatureAttribution[];
   recommended_action?: string;
@@ -47,6 +49,59 @@ export interface PredictionHistoryItem extends ChurnPredictionResult {
 
 export interface PredictionHistoryPaginatedResponse {
   items: PredictionHistoryItem[];
+  total: number;
+  page: number;
+  page_size: number;
+  total_pages: number;
+}
+
+export interface ScoringRunSummary {
+  run_id: string;
+  status: string;
+  model_name: string;
+  model_version: string;
+  schema_version?: string | null;
+  feature_contract_version?: string | null;
+  total_records: number;
+  successful_records: number;
+  failed_records: number;
+  error_summary?: string | null;
+  triggered_by_user_id?: string | null;
+  started_at?: string | null;
+  completed_at?: string | null;
+}
+
+export interface ScoringRunListResponse {
+  items: ScoringRunSummary[];
+  total: number;
+  page: number;
+  page_size: number;
+  total_pages: number;
+}
+
+export interface CustomerPredictionSnapshotItem {
+  snapshot_id: string;
+  scoring_run_id: string;
+  customer_id: string;
+  model_name: string;
+  model_version: string;
+  churn_probability?: number | null;
+  risk_tier?: string | null;
+  priority_score?: number | null;
+  clv?: number | null;
+  cluster_id?: number | null;
+  threshold: number;
+  status: string;
+  error_reason?: string | null;
+  prediction_timestamp: string;
+  metadata?: Record<string, any> | null;
+  shap_explanation?: any[] | Record<string, any> | null;
+  recommendation?: Record<string, any> | null;
+}
+
+export interface CustomerPredictionHistoryResponse {
+  customer_id: string;
+  items: CustomerPredictionSnapshotItem[];
   total: number;
   page: number;
   page_size: number;
@@ -78,3 +133,49 @@ export const getCustomerPredictionHistory = async (
   return fetchApi<PredictionHistoryItem[]>(`/customers/${encodeURIComponent(customerId)}/predictions`);
 };
 
+export const getScoringRuns = async (params: {
+  page?: number;
+  pageSize?: number;
+  status?: string;
+  modelVersion?: string;
+} = {}): Promise<ScoringRunListResponse> => {
+  const query = new URLSearchParams();
+  query.append('page', String(params.page ?? 1));
+  query.append('page_size', String(params.pageSize ?? 20));
+  if (params.status) query.append('status', params.status);
+  if (params.modelVersion) query.append('model_version', params.modelVersion);
+  return fetchApi<ScoringRunListResponse>(`/scoring-runs?${query.toString()}`);
+};
+
+export const getScoringRunDetails = async (runId: string): Promise<ScoringRunSummary> => {
+  return fetchApi<ScoringRunSummary>(`/scoring-runs/${encodeURIComponent(runId)}`);
+};
+
+export const getCustomerPredictionSnapshots = async (
+  customerId: string,
+  params: {
+    page?: number;
+    pageSize?: number;
+    modelVersion?: string;
+    startDate?: string;
+    endDate?: string;
+  } = {}
+): Promise<CustomerPredictionHistoryResponse> => {
+  const query = new URLSearchParams();
+  query.append('page', String(params.page ?? 1));
+  query.append('page_size', String(params.pageSize ?? 20));
+  if (params.modelVersion) query.append('model_version', params.modelVersion);
+  if (params.startDate) query.append('start_date', params.startDate);
+  if (params.endDate) query.append('end_date', params.endDate);
+  return fetchApi<CustomerPredictionHistoryResponse>(
+    `/customers/${encodeURIComponent(customerId)}/prediction-snapshots?${query.toString()}`
+  );
+};
+
+export const getCustomerLatestPredictionSnapshot = async (
+  customerId: string
+): Promise<CustomerPredictionSnapshotItem> => {
+  return fetchApi<CustomerPredictionSnapshotItem>(
+    `/customers/${encodeURIComponent(customerId)}/prediction-snapshots/latest`
+  );
+};

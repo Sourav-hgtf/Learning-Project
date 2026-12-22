@@ -1,5 +1,5 @@
 import { fetchApi } from './client';
-import { ModelMetricsResponse } from '../types';
+import type { ModelMetricsResponse } from '../types';
 
 export interface ActiveModelInfo {
   status: string;
@@ -280,11 +280,30 @@ export const validateCustomerData = async (payload: Record<string, any>): Promis
   });
 };
 
-export const promoteCandidateModel = async (version: string): Promise<{ status: string; promoted_version: string }> => {
-  return fetchApi<{ status: string; promoted_version: string }>(`/models/promote/${version}`, {
+export interface PromotedModelInfo {
+  model_name: string;
+  version: string;
+  status?: string;
+  lifecycle_stage?: string;
+  registered_at?: string;
+  schema_version?: string | null;
+  feature_contract_version?: string | null;
+  preprocessing_version?: string | null;
+  [key: string]: any;
+}
+
+export interface PromoteModelResponse {
+  status: string;
+  promoted: PromotedModelInfo;
+}
+
+export const promoteCandidateModel = async (version: string): Promise<PromoteModelResponse> => {
+  return fetchApi<PromoteModelResponse>(`/models/promote/${encodeURIComponent(version)}`, {
     method: 'POST',
   });
 };
+
+export const promoteModel = promoteCandidateModel;
 
 // ── Observability / Operational Metrics (TASK 12) ───────────────────────────
 

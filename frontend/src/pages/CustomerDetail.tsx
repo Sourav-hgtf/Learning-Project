@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { useParams, Link } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { fetchApi } from '../lib/apiClient';
+import { fetchApi } from '../api/client';
 import { CustomerDetailResponse } from '../types/api';
 import { Eye, CheckCircle, ArrowLeft, AlertCircle, Phone, Mail, Award, DollarSign } from 'lucide-react';
 import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, Cell } from 'recharts';

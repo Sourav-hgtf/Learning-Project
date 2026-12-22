@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { fetchApi } from '../lib/apiClient';
+import { fetchApi } from '../api/client';
 import { CustomerPaginatedResponse, ModelMetricsResponse } from '../types/api';
 import { Users, TrendingDown, DollarSign, CheckCircle2, AlertTriangle } from 'lucide-react';
 import { LineChart, Line, XAxis, YAxis, Tooltip, ResponsiveContainer, BarChart, Bar } from 'recharts';

@@ -5,6 +5,11 @@ import { getCustomers } from '../api/customers';
 import { getCustomerDataQuality } from '../api/monitoring';
 import { StatusBadge } from '../components/common/StatusBadge';
 import {
+  classifyPredictionError,
+  getRiskTierDialColor,
+  isPredictionResultMatchingCustomer,
+} from '../utils/predictionHelpers';
+import {
   Search,
   BrainCircuit,
   Sparkles,
@@ -100,14 +105,8 @@ export const Predictions: React.FC = () => {
     mutation.mutate(id);
   };
 
-  const getDialColor = (prob: number) => {
-    if (prob >= 0.75) return '#ef4444'; // Red (Critical)
-    if (prob >= 0.50) return '#f97316'; // Orange (High)
-    if (prob >= 0.25) return '#f59e0b'; // Amber (Medium)
-    return '#10b981'; // Green (Low)
-  };
-
-  const isMatchingCustomer = result && result.customer_id.toLowerCase() === activeSearchId.toLowerCase();
+  const isMatchingCustomer = isPredictionResultMatchingCustomer(result, activeSearchId);
+  const classifiedError = mutation.isError ? classifyPredictionError(mutation.error, activeSearchId) : null;
 
   // Prepare chart data from explanation attributions
   const chartData = React.useMemo(() => {
@@ -132,12 +131,17 @@ export const Predictions: React.FC = () => {
   return (
     <div className="p-8 space-y-8 max-w-6xl mx-auto">
       <div>
-        <h1 className="text-2xl font-bold tracking-tight text-white flex items-center space-x-2">
-          <BrainCircuit className="w-6 h-6 text-[#F5A623]" />
-          <span>Real-time Churn Prediction & Decision Transparency</span>
-        </h1>
+        <div className="flex flex-wrap items-center gap-3">
+          <h1 className="text-2xl font-bold tracking-tight text-white flex items-center space-x-2">
+            <BrainCircuit className="w-6 h-6 text-[#F5A623]" />
+            <span>Stored Churn Prediction &amp; Decision Transparency</span>
+          </h1>
+          <span className="text-[11px] font-mono px-2.5 py-0.5 rounded-full bg-amber-500/15 text-[#F5A623] border border-amber-500/30">
+            Stored Snapshot Lookup
+          </span>
+        </div>
         <p className="text-xs text-gray-400 mt-1">
-          Production ML inference with transparent risk thresholds, SHAP feature attributions, and prescriptive retention actions.
+          Retrieves the latest completed batch-scoring prediction snapshot with exact model version attribution, SHAP attributions, and retention actions.
         </p>
       </div>
 
@@ -167,7 +171,7 @@ export const Predictions: React.FC = () => {
             className="w-full sm:w-auto px-6 py-2.5 rounded-lg bg-[#F5A623] hover:bg-[#E0951C] text-black font-bold text-xs flex items-center justify-center space-x-2 shadow-lg shadow-[#F5A623]/20 transition disabled:opacity-50"
           >
             <Sparkles className="w-4 h-4 text-black" />
-            <span>{mutation.isPending ? 'Computing ML Risk...' : 'Run Churn Prediction'}</span>
+            <span>{mutation.isPending ? 'Loading Stored Snapshot...' : 'Load Stored Prediction'}</span>
           </button>
         </form>
 
@@ -244,20 +248,19 @@ export const Predictions: React.FC = () => {
         <div className="dark-card p-12 text-center text-gray-400 flex flex-col items-center justify-center space-y-3 border-[#272B36]">
           <RefreshCw className="w-6 h-6 text-[#F5A623] animate-spin" />
           <span className="text-xs font-semibold">
-            Executing production ML inference & SHAP explainability for <strong className="text-white font-mono">{activeSearchId}</strong>...
+            Retrieving latest completed prediction snapshot &amp; SHAP explainability for <strong className="text-white font-mono">{activeSearchId}</strong>...
           </span>
         </div>
       )}
 
       {/* Error State */}
-      {mutation.isError && !mutation.isPending && (
+      {classifiedError && !mutation.isPending && (
         <div className="dark-card p-8 text-center flex flex-col items-center justify-center space-y-4 border-red-500/40 bg-red-950/20">
           <AlertTriangle className="w-8 h-8 text-red-400" />
-          <div className="space-y-1">
-            <h3 className="text-sm font-bold text-red-300">Prediction Blocked / Unavailable</h3>
-            <p className="text-xs text-gray-400 max-w-md">
-              Production ML inference could not be completed for subscriber <strong className="text-white font-mono">{activeSearchId}</strong>.
-              This may be due to missing records or critical pre-inference data quality validation failures.
+          <div className="space-y-1.5">
+            <h3 className="text-sm font-bold text-red-300">{classifiedError.title}</h3>
+            <p className="text-xs text-gray-300 max-w-lg font-mono bg-black/30 px-3 py-2 rounded border border-red-500/20">
+              {classifiedError.detail}
             </p>
           </div>
           <button
@@ -265,7 +268,7 @@ export const Predictions: React.FC = () => {
             className="px-4 py-2 rounded-lg bg-red-900/60 hover:bg-red-900 border border-red-500/50 text-xs font-semibold text-white flex items-center space-x-2 transition"
           >
             <RefreshCw className="w-3.5 h-3.5" />
-            <span>Retry Prediction</span>
+            <span>Retry Lookup</span>
           </button>
         </div>
       )}
@@ -286,7 +289,7 @@ export const Predictions: React.FC = () => {
                     cx="80"
                     cy="80"
                     r="70"
-                    stroke={getDialColor(result.churn_probability)}
+                    stroke={getRiskTierDialColor(result.risk_tier)}
                     strokeWidth="12"
                     fill="transparent"
                     strokeDasharray={440}
@@ -312,13 +315,18 @@ export const Predictions: React.FC = () => {
             {/* Model Metadata Card */}
             <div className="dark-card p-6 space-y-4 lg:col-span-2 flex flex-col justify-between">
               <div>
-                <h3 className="text-sm font-bold text-white uppercase tracking-wider">Customer Risk Profile</h3>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="text-sm font-bold text-white uppercase tracking-wider">Stored Prediction Snapshot</h3>
+                  <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-[#1A1D24] border border-[#272B36] text-gray-300">
+                    Source: {result.prediction_source || 'STORED_SNAPSHOT'}
+                  </span>
+                </div>
                 <p className="text-xs text-gray-400 mt-1">
-                  Active production model attributions for subscriber <strong className="text-white font-mono">{result.customer_id}</strong>.
+                  Snapshot attribution for subscriber <strong className="text-white font-mono">{result.customer_id}</strong>.
                 </p>
               </div>
 
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 text-xs">
                 <div className="bg-[#1A1D24] p-3 rounded-lg border border-[#272B36] space-y-1">
                   <span className="text-gray-400 text-[10px]">Customer ID</span>
                   <p className="font-mono font-bold text-white truncate">{result.customer_id}</p>
@@ -328,12 +336,22 @@ export const Predictions: React.FC = () => {
                   <p className="font-mono font-semibold text-[#F5A623]">{result.model_version}</p>
                 </div>
                 <div className="bg-[#1A1D24] p-3 rounded-lg border border-[#272B36] space-y-1">
-                  <span className="text-gray-400 text-[10px]">Model Architecture</span>
+                  <span className="text-gray-400 text-[10px]">Model Name</span>
                   <p className="font-semibold text-gray-200 truncate">{result.model_name}</p>
                 </div>
                 <div className="bg-[#1A1D24] p-3 rounded-lg border border-[#272B36] space-y-1">
-                  <span className="text-gray-400 text-[10px]">Prediction Time</span>
-                  <p className="text-gray-300 text-[11px]">{new Date(result.prediction_timestamp).toLocaleTimeString()}</p>
+                  <span className="text-gray-400 text-[10px]">Scoring Run ID</span>
+                  <p className="font-mono text-gray-200 truncate" title={result.scoring_run_id || 'Unavailable'}>
+                    {result.scoring_run_id || 'Unavailable'}
+                  </p>
+                </div>
+                <div className="bg-[#1A1D24] p-3 rounded-lg border border-[#272B36] space-y-1">
+                  <span className="text-gray-400 text-[10px]">Prediction Source</span>
+                  <p className="font-mono text-emerald-400 truncate">{result.prediction_source || 'STORED_SNAPSHOT'}</p>
+                </div>
+                <div className="bg-[#1A1D24] p-3 rounded-lg border border-[#272B36] space-y-1">
+                  <span className="text-gray-400 text-[10px]">Snapshot Timestamp</span>
+                  <p className="text-gray-300 text-[11px]">{new Date(result.prediction_timestamp).toLocaleString()}</p>
                 </div>
               </div>
 

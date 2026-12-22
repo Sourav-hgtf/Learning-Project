@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { fetchApi } from '../lib/apiClient';
+import { fetchApi } from '../api/client';
 import { CustomerPaginatedResponse } from '../types/api';
 import { Search, Download, Filter, ChevronLeft, ChevronRight } from 'lucide-react';
 import { Link } from 'react-router-dom';

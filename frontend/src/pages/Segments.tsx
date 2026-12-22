@@ -1,6 +1,6 @@
 import React, { useState, useMemo } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { fetchApi } from '../lib/apiClient';
+import { fetchApi } from '../api/client';
 import {
   SegmentOverviewResponse,
   SegmentProfile,
