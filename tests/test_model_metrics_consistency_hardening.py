@@ -62,10 +62,15 @@ def test_missing_metrics_and_confusion_matrix_remain_unavailable(tmp_path, monke
         model_name="UnEvaluated_Model",
         version="v_uneval_001",
         metrics={},
-        feature_names=["f1", "f2"],
+        feature_names=["tenure_months", "monthly_charges"],
         hyperparameters={"strategy": "most_frequent"},
-        promote=True,
+        promote=False,
     )
+    m = reg._load_metadata()
+    m["models"]["v_uneval_001"]["lifecycle_stage"] = "PRODUCTION"
+    m["models"]["v_uneval_001"]["status"] = "PROMOTED"
+    m["promoted_version"] = "v_uneval_001"
+    reg._save_metadata(m)
     monkeypatch.setattr("backend.app.api.v1.models.ModelRegistry", lambda: ModelRegistry(registry_dir=tmp_path))
 
     res_metrics = client.get("/api/v1/models/metrics", headers=admin_headers)
@@ -214,7 +219,7 @@ def test_production_metrics_not_computed_without_ground_truth_labels(tmp_path, m
         model_name="Eval_Model",
         version="v_eval_gt_1",
         metrics={"precision": 0.85, "recall": 0.90, "f1": 0.87, "roc_auc": 0.92, "pr_auc": 0.88},
-        feature_names=["f1"],
+        feature_names=["tenure_months"],
         hyperparameters={},
         promote=True,
     )
@@ -254,7 +259,7 @@ def test_integrity_verification_enforced_before_healthy_status(tmp_path, monkeyp
         model_name="Tampered_Model",
         version="v_tamper_1",
         metrics={"precision": 0.8, "recall": 0.8, "f1": 0.8},
-        feature_names=["f1"],
+        feature_names=["tenure_months"],
         hyperparameters={},
         promote=True,
     )

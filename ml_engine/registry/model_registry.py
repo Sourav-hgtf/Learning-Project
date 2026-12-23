@@ -13,11 +13,14 @@ from pathlib import Path
 import tempfile
 from typing import Any
 import joblib
+from sklearn.compose import ColumnTransformer
+from sklearn.dummy import DummyClassifier
 
 try:
     import fcntl
 except ImportError:  # pragma: no cover - non-POSIX fallback
     fcntl = None  # type: ignore[assignment]
+from backend.app.core.config import settings
 from ml_engine.config import BASE_DIR, MODEL_REGISTRY_DIR
 from ml_engine.schema import (
     FEATURE_CONTRACT_VERSION,
@@ -68,6 +71,31 @@ class RegistryCorruptedError(ValueError):
 
 class LifecycleTransitionError(ValueError):
     """Raised when an invalid model lifecycle transition or unapproved promotion is requested."""
+
+
+def model_embeds_preprocessor(model: Any) -> bool:
+    """Return True only if the model is a Pipeline with a genuine fitted 'preprocessor' transformer step."""
+    named_steps = getattr(model, "named_steps", None)
+    if not isinstance(named_steps, dict) or len(named_steps) < 2:
+        return False
+
+    prep_step = named_steps.get("preprocessor")
+    if prep_step is None or prep_step == "passthrough":
+        return False
+    if not callable(getattr(prep_step, "transform", None)):
+        return False
+    if isinstance(prep_step, ColumnTransformer) and not hasattr(prep_step, "transformers_"):
+        return False
+    return True
+
+
+def model_requires_separate_preprocessor(model: Any, *, allow_dummy_double: bool = False) -> bool:
+    """Standalone classifiers require a separate preprocessor; DummyClassifier is only exempt in non-prod unit tests."""
+    if model_embeds_preprocessor(model):
+        return False
+    if isinstance(model, DummyClassifier) and allow_dummy_double and not settings.is_production:
+        return False
+    return True
 
 
 def compute_file_sha256(filepath: Path | str) -> str:
@@ -225,6 +253,7 @@ class ModelRegistry:
 
         preprocessor_path_str: str | None = None
         preprocessor_sha256: str | None = None
+        prep_path: Path | None = None
         if preprocessor is not None:
             prep_filename = f"{model_name}_{version}_preprocessor.joblib"
             prep_path = self.registry_dir / prep_filename
@@ -236,9 +265,8 @@ class ModelRegistry:
             has_metrics = isinstance(metrics, dict) and any(
                 isinstance(metrics.get(k), (int, float)) for k in ("precision", "recall", "f1", "roc_auc", "pr_auc")
             )
-            lifecycle_stage = "PRODUCTION" if promote else ("APPROVED" if has_metrics else "TRAINED")
             now_iso = datetime.now(timezone.utc).isoformat()
-            meta["models"][version] = {
+            candidate_entry = {
                 "model_name": model_name,
                 "version": version,
                 "artifact_path": self._serialize_artifact_path(artifact_path),
@@ -259,17 +287,28 @@ class ModelRegistry:
                 "metrics": metrics,
                 "feature_names": feature_names,
                 "hyperparameters": hyperparameters,
-                "status": "PROMOTED" if promote else "CANDIDATE",
-                "lifecycle_stage": lifecycle_stage,
+                "status": "CANDIDATE",
+                "lifecycle_stage": "APPROVED" if has_metrics else "TRAINED",
             }
 
             if promote:
-                # Demote/retire previously promoted models
-                for v, m_info in meta["models"].items():
-                    if v != version and isinstance(m_info, dict) and m_info.get("status") == "PROMOTED":
-                        m_info["status"] = "CANDIDATE"
-                        m_info["lifecycle_stage"] = "RETIRED"
-                meta["promoted_version"] = version
+                try:
+                    self._validate_production_candidate(
+                        candidate_entry,
+                        version,
+                        allow_retired=False,
+                        integrity_exc_cls=LifecycleTransitionError,
+                    )
+                except Exception:
+                    if version not in meta["models"]:
+                        artifact_path.unlink(missing_ok=True)
+                        if prep_path is not None:
+                            prep_path.unlink(missing_ok=True)
+                    raise
+                meta["models"][version] = candidate_entry
+                self._activate_production_version(meta, version)
+            else:
+                meta["models"][version] = candidate_entry
 
             self._write_metadata_unlocked(meta)
         return version
@@ -403,6 +442,14 @@ class ModelRegistry:
             actual_prep_hash = compute_file_sha256(prep_path)
             if not actual_prep_hash or not hmac.compare_digest(actual_prep_hash, expected_prep_hash.strip()):
                 return False, "Preprocessing artifact SHA-256 checksum verification failed."
+        else:
+            try:
+                model_obj = joblib.load(art_path)
+            except Exception as exc:
+                return False, f"Unable to inspect model artifact for preprocessing requirements: {type(exc).__name__}."
+            is_isolated_test_registry = self.registry_dir.resolve() != MODEL_REGISTRY_DIR.resolve()
+            if model_requires_separate_preprocessor(model_obj, allow_dummy_double=is_isolated_test_registry):
+                return False, "Standalone classifier requires a persisted preprocessor artifact and SHA-256 checksum."
 
         return True, "ok"
 

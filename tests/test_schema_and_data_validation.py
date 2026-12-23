@@ -208,10 +208,15 @@ def test_11_12_13_inference_schema_and_contract_compatibility(tmp_path):
         metrics={"precision": 0.8, "recall": 0.8, "f1": 0.8},
         feature_names=["tenure_months", "monthly_charges"],
         hyperparameters={},
-        promote=True,
+        promote=False,
         schema_version="99.0.0",  # Incompatible major schema version
         feature_contract_version=FEATURE_CONTRACT_VERSION,
     )
+    m = reg._load_metadata()
+    m["models"]["v_compat_1"]["lifecycle_stage"] = "PRODUCTION"
+    m["models"]["v_compat_1"]["status"] = "PROMOTED"
+    m["promoted_version"] = "v_compat_1"
+    reg._save_metadata(m)
     svc = ProductionInferenceService(registry=reg)
     with pytest.raises(FeatureSchemaError, match="incompatible"):
         svc.load_production_model()
@@ -301,10 +306,15 @@ def test_16_remediation_legacy_unversioned_and_empty_versions_rejected(tmp_path)
         metrics={"precision": 0.8, "recall": 0.8, "f1": 0.8},
         feature_names=["tenure_months", "monthly_charges"],
         hyperparameters={},
-        promote=True,
+        promote=False,
         schema_version=None,
         feature_contract_version=None,
     )
+    m = reg._load_metadata()
+    m["models"]["v_legacy_none"]["lifecycle_stage"] = "PRODUCTION"
+    m["models"]["v_legacy_none"]["status"] = "PROMOTED"
+    m["promoted_version"] = "v_legacy_none"
+    reg._save_metadata(m)
     with pytest.raises(FeatureSchemaError, match="unversioned legacy"):
         svc.load_production_model()
 

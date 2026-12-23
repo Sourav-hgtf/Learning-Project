@@ -260,51 +260,6 @@
       "row_count": 500,
       "registered_at": "2026-12-22T15:37:01.759055+00:00",
       "notes": "Cell2Cell Kaggle dataset. Raw file: tmp0j57s_xx.csv"
-    },
-    "synthetic_raw_usage": {
-      "name": "synthetic_raw_usage",
-      "source": "synthetic",
-      "path": "/private/var/folders/rk/hmwcksgn2wgfgmwh94xn78600000gn/T/pytest-of-souravranjansamal/pytest-1/test_9_10_11_ingestion_checksu0/raw_usage.csv",
-      "sha256": "61747faa4185f89f34f3747e3b741c08fa5b2fb1777533b47458b39ae435449a",
-      "row_count": 9,
-      "registered_at": "2026-12-23T10:05:38.195126+00:00",
-      "notes": "Synthetic telecom dataset"
-    },
-    "synthetic_partial_null_email": {
-      "name": "synthetic_partial_null_email",
-      "source": "synthetic",
-      "path": "/private/var/folders/rk/hmwcksgn2wgfgmwh94xn78600000gn/T/pytest-of-souravranjansamal/pytest-1/test_9_10_11_ingestion_checksu0/partial_null_email.csv",
-      "sha256": "b4292aecd9a90f2e62a96365af14bacf404bd7e70c3105ac6602a45f8029d4a2",
-      "row_count": 1,
-      "registered_at": "2026-12-23T10:05:38.228700+00:00",
-      "notes": "Synthetic telecom dataset"
-    },
-    "synthetic_init": {
-      "name": "synthetic_init",
-      "source": "synthetic",
-      "path": "/private/var/folders/rk/hmwcksgn2wgfgmwh94xn78600000gn/T/pytest-of-souravranjansamal/pytest-1/test_16_safe_partial_ingestion0/init.csv",
-      "sha256": "b82d47a8a0dac18abd55d9b62b16e205c9b5babc09ad3490d46aeeff57fac9a0",
-      "row_count": 2,
-      "registered_at": "2026-12-23T10:05:38.904183+00:00",
-      "notes": "Synthetic telecom dataset"
-    },
-    "synthetic_missing_num": {
-      "name": "synthetic_missing_num",
-      "source": "synthetic",
-      "path": "/private/var/folders/rk/hmwcksgn2wgfgmwh94xn78600000gn/T/pytest-of-souravranjansamal/pytest-1/test_16_safe_partial_ingestion0/missing_num.csv",
-      "sha256": "035e373527f057098a7eaac8b87fdd1076caecd55364510032179dcd0b307455",
-      "row_count": 1,
-      "registered_at": "2026-12-23T10:05:38.935702+00:00",
-      "notes": "Synthetic telecom dataset"
-    },
-    "synthetic_explicit_zero": {
-      "name": "synthetic_explicit_zero",
-      "source": "synthetic",
-      "path": "/private/var/folders/rk/hmwcksgn2wgfgmwh94xn78600000gn/T/pytest-of-souravranjansamal/pytest-1/test_16_safe_partial_ingestion0/explicit_zero.csv",
-      "sha256": "55d357618db125c7eaa0a0cbf588c99e79cc3c505ee2768daca7d4b7982137b5",
-      "row_count": 1,
-      "registered_at": "2026-12-23T10:05:38.960273+00:00",
-      "notes": "Synthetic telecom dataset"
     }
   }
 }

@@ -11,6 +11,7 @@ import pandas as pd
 import pytest
 from sklearn.linear_model import LogisticRegression
 
+from ml_engine.pipelines import dataset_registry as dataset_registry_mod
 from ml_engine.pipelines import ingestion as ingestion_mod
 from ml_engine.pipelines import training as training_mod
 from ml_engine.pipelines.feature_engineering import compute_derived_features, get_feature_definitions
@@ -33,6 +34,18 @@ from ml_engine.schema import (
     DataValidationError,
     check_preprocessing_compatibility,
 )
+
+
+@pytest.fixture(autouse=True)
+def _isolate_dataset_registry(tmp_path, monkeypatch):
+    """Ensure ingestion tests never write synthetic paths into data/raw/dataset_registry.json."""
+    iso_reg_file = tmp_path / "dataset_registry.json"
+    monkeypatch.setattr(dataset_registry_mod, "_REGISTRY_FILE", iso_reg_file)
+    monkeypatch.setattr(
+        ingestion_mod,
+        "DatasetRegistry",
+        lambda registry_file=iso_reg_file: dataset_registry_mod.DatasetRegistry(registry_file=registry_file),
+    )
 
 
 def _make_raw_df(n: int = 40, seed: int = 42) -> pd.DataFrame:
@@ -244,10 +257,15 @@ def test_7_8_13_preprocessing_artifact_persistence_reload_and_incompatible_rejec
         metrics={"roc_auc": 0.8},
         feature_names=features,
         hyperparameters={},
-        promote=True,
+        promote=False,
         preprocessor=bad_bundle,
         preprocessing_version="99.0.0",
     )
+    m = reg._load_metadata()
+    m["models"]["v_bad_prep"]["lifecycle_stage"] = "PRODUCTION"
+    m["models"]["v_bad_prep"]["status"] = "PROMOTED"
+    m["promoted_version"] = "v_bad_prep"
+    reg._save_metadata(m)
     service = ProductionInferenceService(registry=reg)
     with pytest.raises(PreprocessingCompatibilityError):
         service.load_production_model()

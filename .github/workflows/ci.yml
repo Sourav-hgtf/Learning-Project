@@ -62,3 +62,101 @@ jobs:
         env:
           VITE_API_URL: "http://localhost:8000"
         run: npm run build
+
+  docker-compose-smoke-test:
+    name: Docker Compose Runtime Verification
+    runs-on: ubuntu-latest
+    env:
+      COMPOSE_PROJECT_NAME: ci-smoke-${{ github.run_id }}-${{ github.run_attempt }}
+      APP_ENV: staging
+      DEBUG: "false"
+      POSTGRES_USER: ci_postgres
+      POSTGRES_PASSWORD: ci_only_ephemeral_pg_password_987654
+      POSTGRES_DB: telecom_churn_ci
+      JWT_SECRET_KEY: ci_only_ephemeral_jwt_secret_key_at_least_32_chars_long_12345
+      ALLOWED_ORIGINS: "http://localhost:3000,http://127.0.0.1:3000"
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Verify Docker & Compose Availability
+        run: |
+          docker --version
+          docker compose version
+          docker compose config -q
+
+      - name: Build Backend & Frontend Images
+        run: |
+          docker compose build backend frontend
+
+      - name: Start Compose Stack & Verify Dependency Health
+        run: |
+          set -euo pipefail
+          docker compose up -d --wait postgres
+          docker compose up --exit-code-from migrate migrate
+          docker compose up -d --wait backend frontend
+          docker compose ps -a
+
+      - name: Verify Frontend, Nginx Proxy, Auth & Readiness Endpoints
+        run: |
+          set -euo pipefail
+          # 1. Frontend root (React SPA via Nginx)
+          root_code=$(curl -s -o /tmp/root.html -w "%{http_code}" http://127.0.0.1:3000/)
+          echo "frontend_root_http=$root_code"
+          test "$root_code" = "200"
+          grep -qi "<!doctype html>" /tmp/root.html
+
+          # 2. Liveness via Nginx /api/ proxy -> FastAPI /api/v1/live
+          live_code=$(curl -s -o /tmp/live.json -w "%{http_code}" http://127.0.0.1:3000/api/v1/live)
+          echo "live_http=$live_code body=$(cat /tmp/live.json)"
+          test "$live_code" = "200"
+          grep -Eq '"status"[[:space:]]*:[[:space:]]*"alive"' /tmp/live.json
+
+          # 3. Readiness via Nginx /api/ proxy -> FastAPI /api/v1/ready (DB must be true; legacy model may return 503)
+          ready_code=$(curl -s -o /tmp/ready.json -w "%{http_code}" http://127.0.0.1:3000/api/v1/ready)
+          echo "ready_http=$ready_code body=$(cat /tmp/ready.json)"
+          test "$ready_code" = "200" -o "$ready_code" = "503"
+          grep -Eq '"database"[[:space:]]*:[[:space:]]*true' /tmp/ready.json
+
+          # 4. Protected endpoint rejects unauthenticated requests with 401
+          unauth_code=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:3000/api/v1/customers)
+          echo "unauth_customers_http=$unauth_code"
+          test "$unauth_code" = "401"
+
+          # 5. Auth login endpoint reachable through Nginx proxy
+          login_code=$(curl -s -o /dev/null -w "%{http_code}" -X POST -H "Content-Type: application/json" -d '{"username":"nonexistent","password":"invalid"}' http://127.0.0.1:3000/api/v1/auth/login)
+          echo "auth_login_http=$login_code"
+          test "$login_code" = "401" -o "$login_code" = "422"
+
+      - name: Verify Alembic Schema & PostgreSQL Persistence Across Restart
+        run: |
+          set -euo pipefail
+          docker compose exec -T postgres psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT version_num FROM alembic_version;"
+          docker compose exec -T postgres psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "\dt"
+          docker compose exec -T postgres psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "CREATE TABLE IF NOT EXISTS ci_persistence_probe (id INT PRIMARY KEY, marker TEXT); INSERT INTO ci_persistence_probe (id, marker) VALUES (1, 'persisted_ok') ON CONFLICT (id) DO NOTHING;"
+          docker compose restart postgres
+          ready=false
+          for i in $(seq 1 20); do
+            if docker compose exec -T postgres pg_isready -U "$POSTGRES_USER" -d "$POSTGRES_DB" >/dev/null 2>&1; then
+              ready=true
+              break
+            fi
+            sleep 1
+          done
+          test "$ready" = "true"
+          persisted=$(docker compose exec -T postgres psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -tAc "SELECT marker FROM ci_persistence_probe WHERE id = 1;" | tr -d '[:space:]')
+          echo "persisted_marker=$persisted"
+          test "$persisted" = "persisted_ok"
+          docker compose exec -T postgres psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "DROP TABLE IF EXISTS ci_persistence_probe;"
+
+      - name: Collect Container Logs on Failure
+        if: failure()
+        run: |
+          docker compose ps -a
+          docker compose logs --no-color --tail=100
+
+      - name: Cleanup Isolated Compose Stack & Volumes
+        if: always()
+        run: |
+          docker compose down -v --remove-orphans

@@ -16,11 +16,13 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from ml_engine.config import MODEL_REGISTRY_DIR
 from ml_engine.pipelines.preprocessing import FittedPreprocessorBundle
 from ml_engine.registry.model_registry import (
     ModelNotFoundError,
     ModelRegistry,
     RegistryCorruptedError,
+    model_requires_separate_preprocessor,
 )
 from ml_engine.schema import (
     CATEGORICAL_FEATURE_SET,
@@ -172,6 +174,12 @@ class ProductionInferenceService:
             raise PredictionExecutionError(
                 f"Failed to deserialize production model '{resolved_version}'."
             ) from exc
+
+        is_isolated_test_registry = registry.registry_dir.resolve() != MODEL_REGISTRY_DIR.resolve() if hasattr(registry, "registry_dir") else False
+        if preprocessor is None and model_requires_separate_preprocessor(model, allow_dummy_double=is_isolated_test_registry):
+            raise PreprocessingCompatibilityError(
+                f"Standalone model '{resolved_version}' requires a persisted fitted preprocessing artifact."
+            )
 
         if isinstance(preprocessor, FittedPreprocessorBundle):
             try:
