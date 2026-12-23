@@ -3,6 +3,7 @@
 Manages model artifact persistence (.joblib/.pkl), SHA-256 checksums, and metadata versioning.
 """
 
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import hashlib
 import hmac
@@ -110,16 +111,39 @@ class ModelRegistry:
             )
         return meta
 
-    def _save_metadata(self, meta: dict[str, Any]):
-        self.registry_dir.mkdir(parents=True, exist_ok=True)
-        lock_path = self.registry_dir / ".registry_metadata.lock"
-        tmp_path: str | None = None
-        lock_fd = None
-        try:
-            lock_fd = open(lock_path, "a+", encoding="utf-8")
-            if fcntl is not None:
-                fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX)
+    def _lock_file_path(self) -> Path:
+        return self.registry_dir / ".registry_metadata.lock"
 
+    @contextmanager
+    def _acquire_metadata_lock(self):
+        """Acquire an exclusive cross-process file lock on the registry metadata lockfile."""
+        self.registry_dir.mkdir(parents=True, exist_ok=True)
+        lock_path = self._lock_file_path()
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o644)
+        lock_file = os.fdopen(fd, "a+", encoding="utf-8")
+        try:
+            if fcntl is not None:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            yield
+        finally:
+            try:
+                if fcntl is not None:
+                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+            finally:
+                lock_file.close()
+
+    @contextmanager
+    def _metadata_transaction(self):
+        """Execute a complete read-validate-mutate-persist cycle under one exclusive lock."""
+        with self._acquire_metadata_lock():
+            meta = self._load_metadata()
+            yield meta
+
+    def _write_metadata_unlocked(self, meta: dict[str, Any]):
+        """Atomically write metadata while the caller already holds _acquire_metadata_lock()."""
+        self.registry_dir.mkdir(parents=True, exist_ok=True)
+        tmp_path: str | None = None
+        try:
             with tempfile.NamedTemporaryFile(
                 mode="w",
                 encoding="utf-8",
@@ -141,13 +165,10 @@ class ModelRegistry:
             raise RegistryCorruptedError(
                 f"Failed to persist model registry metadata safely ({type(exc).__name__})."
             ) from exc
-        finally:
-            if lock_fd is not None:
-                try:
-                    if fcntl is not None:
-                        fcntl.flock(lock_fd.fileno(), fcntl.LOCK_UN)
-                finally:
-                    lock_fd.close()
+
+    def _save_metadata(self, meta: dict[str, Any]):
+        with self._acquire_metadata_lock():
+            self._write_metadata_unlocked(meta)
 
     def _serialize_artifact_path(self, path: Path) -> str:
         """Persist application-relative paths when inside BASE_DIR to remain portable across hosts/containers."""
@@ -211,46 +232,46 @@ class ModelRegistry:
             preprocessor_path_str = self._serialize_artifact_path(prep_path)
             preprocessor_sha256 = compute_file_sha256(prep_path)
 
-        meta = self._load_metadata()
-        has_metrics = isinstance(metrics, dict) and any(
-            isinstance(metrics.get(k), (int, float)) for k in ("precision", "recall", "f1", "roc_auc", "pr_auc")
-        )
-        lifecycle_stage = "PRODUCTION" if promote else ("APPROVED" if has_metrics else "TRAINED")
-        now_iso = datetime.now(timezone.utc).isoformat()
-        meta["models"][version] = {
-            "model_name": model_name,
-            "version": version,
-            "artifact_path": self._serialize_artifact_path(artifact_path),
-            "sha256": sha256_hash,
-            "preprocessor_path": preprocessor_path_str,
-            "preprocessor_sha256": preprocessor_sha256,
-            "preprocessing_version": preprocessing_version,
-            "registered_at": now_iso,
-            "training_timestamp": training_timestamp or now_iso,
-            "evaluation_run_id": evaluation_run_id or f"eval-{version}",
-            "schema_version": schema_version,
-            "feature_contract_version": feature_contract_version,
-            "dataset_id": dataset_id,
-            "dataset_version": dataset_version,
-            "dataset_checksum": dataset_checksum,
-            "git_commit_sha": git_commit_sha,
-            "dependency_versions": dependency_versions or {},
-            "metrics": metrics,
-            "feature_names": feature_names,
-            "hyperparameters": hyperparameters,
-            "status": "PROMOTED" if promote else "CANDIDATE",
-            "lifecycle_stage": lifecycle_stage,
-        }
+        with self._metadata_transaction() as meta:
+            has_metrics = isinstance(metrics, dict) and any(
+                isinstance(metrics.get(k), (int, float)) for k in ("precision", "recall", "f1", "roc_auc", "pr_auc")
+            )
+            lifecycle_stage = "PRODUCTION" if promote else ("APPROVED" if has_metrics else "TRAINED")
+            now_iso = datetime.now(timezone.utc).isoformat()
+            meta["models"][version] = {
+                "model_name": model_name,
+                "version": version,
+                "artifact_path": self._serialize_artifact_path(artifact_path),
+                "sha256": sha256_hash,
+                "preprocessor_path": preprocessor_path_str,
+                "preprocessor_sha256": preprocessor_sha256,
+                "preprocessing_version": preprocessing_version,
+                "registered_at": now_iso,
+                "training_timestamp": training_timestamp or now_iso,
+                "evaluation_run_id": evaluation_run_id or f"eval-{version}",
+                "schema_version": schema_version,
+                "feature_contract_version": feature_contract_version,
+                "dataset_id": dataset_id,
+                "dataset_version": dataset_version,
+                "dataset_checksum": dataset_checksum,
+                "git_commit_sha": git_commit_sha,
+                "dependency_versions": dependency_versions or {},
+                "metrics": metrics,
+                "feature_names": feature_names,
+                "hyperparameters": hyperparameters,
+                "status": "PROMOTED" if promote else "CANDIDATE",
+                "lifecycle_stage": lifecycle_stage,
+            }
 
-        if promote:
-            # Demote/retire previously promoted models
-            for v, m_info in meta["models"].items():
-                if v != version and isinstance(m_info, dict) and m_info.get("status") == "PROMOTED":
-                    m_info["status"] = "CANDIDATE"
-                    m_info["lifecycle_stage"] = "RETIRED"
-            meta["promoted_version"] = version
+            if promote:
+                # Demote/retire previously promoted models
+                for v, m_info in meta["models"].items():
+                    if v != version and isinstance(m_info, dict) and m_info.get("status") == "PROMOTED":
+                        m_info["status"] = "CANDIDATE"
+                        m_info["lifecycle_stage"] = "RETIRED"
+                meta["promoted_version"] = version
 
-        self._save_metadata(meta)
+            self._write_metadata_unlocked(meta)
         return version
 
     def get_model(self, version: str | None = None) -> tuple[Any, dict[str, Any]]:
@@ -338,6 +359,53 @@ class ModelRegistry:
             )
         return m_info
 
+    def _resolve_preprocessor_path(self, m_info: dict[str, Any]) -> Path | None:
+        raw_prep_path = m_info.get("preprocessor_path")
+        if not isinstance(raw_prep_path, str) or not raw_prep_path.strip():
+            return None
+        prep_path = Path(raw_prep_path)
+        if not prep_path.exists() and not prep_path.is_absolute():
+            repo_relative = BASE_DIR / prep_path
+            prep_path = repo_relative if repo_relative.exists() else prep_path
+        if not prep_path.exists():
+            relocated = self.registry_dir / prep_path.name
+            prep_path = relocated if relocated.exists() else prep_path
+        return prep_path
+
+    def _verify_entry_integrity(self, m_info: dict[str, Any]) -> tuple[bool, str]:
+        """Verify classifier and preprocessor existence and SHA-256 checksums."""
+        try:
+            art_path = self._resolve_artifact_path(m_info)
+        except (ValueError, OSError) as exc:
+            return False, str(exc)
+
+        if not art_path.exists():
+            return False, "Model artifact file is missing."
+
+        expected_hash = m_info.get("sha256")
+        if not isinstance(expected_hash, str) or not expected_hash.strip():
+            return False, "Model artifact SHA-256 checksum metadata is missing."
+
+        actual_hash = compute_file_sha256(art_path)
+        if not actual_hash or not hmac.compare_digest(actual_hash, expected_hash.strip()):
+            return False, "Model artifact SHA-256 checksum verification failed."
+
+        raw_prep_path = m_info.get("preprocessor_path")
+        expected_prep_hash = m_info.get("preprocessor_sha256")
+        if raw_prep_path or expected_prep_hash:
+            if not isinstance(raw_prep_path, str) or not raw_prep_path.strip():
+                return False, "Preprocessing artifact path metadata is missing."
+            if not isinstance(expected_prep_hash, str) or not expected_prep_hash.strip():
+                return False, "Preprocessing artifact SHA-256 checksum metadata is missing."
+            prep_path = self._resolve_preprocessor_path(m_info)
+            if prep_path is None or not prep_path.exists():
+                return False, "Preprocessing artifact file is missing."
+            actual_prep_hash = compute_file_sha256(prep_path)
+            if not actual_prep_hash or not hmac.compare_digest(actual_prep_hash, expected_prep_hash.strip()):
+                return False, "Preprocessing artifact SHA-256 checksum verification failed."
+
+        return True, "ok"
+
     def verify_integrity(self, version: str | None = None) -> bool:
         """Verify SHA-256 checksum and artifact presence for specified version or active model."""
         try:
@@ -350,42 +418,11 @@ class ModelRegistry:
                 m_info = meta["models"][version]
                 if not isinstance(m_info, dict):
                     return False
-            art_path = self._resolve_artifact_path(m_info)
         except (ValueError, OSError):
             return False
 
-        if not art_path.exists():
-            return False
-
-        expected_hash = m_info.get("sha256")
-        if not isinstance(expected_hash, str) or not expected_hash.strip():
-            return False
-
-        actual_hash = compute_file_sha256(art_path)
-        if not actual_hash or not hmac.compare_digest(actual_hash, expected_hash.strip()):
-            return False
-
-        raw_prep_path = m_info.get("preprocessor_path")
-        expected_prep_hash = m_info.get("preprocessor_sha256")
-        if raw_prep_path or expected_prep_hash:
-            if not isinstance(raw_prep_path, str) or not raw_prep_path.strip():
-                return False
-            if not isinstance(expected_prep_hash, str) or not expected_prep_hash.strip():
-                return False
-            prep_path = Path(raw_prep_path)
-            if not prep_path.exists() and not prep_path.is_absolute():
-                repo_relative = BASE_DIR / prep_path
-                prep_path = repo_relative if repo_relative.exists() else prep_path
-            if not prep_path.exists():
-                relocated = self.registry_dir / prep_path.name
-                prep_path = relocated if relocated.exists() else prep_path
-            if not prep_path.exists():
-                return False
-            actual_prep_hash = compute_file_sha256(prep_path)
-            if not actual_prep_hash or not hmac.compare_digest(actual_prep_hash, expected_prep_hash.strip()):
-                return False
-
-        return True
+        ok, _ = self._verify_entry_integrity(m_info)
+        return ok
 
     def list_models(self) -> list[dict[str, Any]]:
         """List all registered models and metadata."""
@@ -406,90 +443,28 @@ class ModelRegistry:
         raw_status = str(m_info.get("status", "CANDIDATE")).upper()
         return LEGACY_STATUS_TO_LIFECYCLE.get(raw_status, "TRAINED")
 
-    def transition_lifecycle(self, version: str, target_stage: str) -> dict[str, Any]:
-        """Transition a model version along the validated lifecycle."""
-        target = target_stage.strip().upper()
-        if target not in LIFECYCLE_STAGES:
-            raise LifecycleTransitionError(
-                f"Invalid lifecycle stage '{target_stage}'. Must be one of {LIFECYCLE_STAGES}."
-            )
-
-        meta = self._load_metadata()
-        if version not in meta["models"]:
-            raise ModelNotFoundError(f"Version '{version}' not found.")
-
-        m_info = meta["models"][version]
-        if not isinstance(m_info, dict):
-            raise RegistryCorruptedError(f"Metadata for version '{version}' is corrupted.")
-
+    def _validate_production_candidate(
+        self,
+        m_info: dict[str, Any],
+        version: str,
+        *,
+        allow_retired: bool = False,
+        integrity_exc_cls: type[ValueError] = RegistryCorruptedError,
+    ) -> None:
+        """Centralized validation enforced for every promotion or rollback to PRODUCTION."""
         current_stage = self.resolve_lifecycle_stage(m_info)
-        if current_stage != target and target not in _ALLOWED_LIFECYCLE_TRANSITIONS.get(current_stage, set()):
-            raise LifecycleTransitionError(
-                f"Invalid lifecycle transition for '{version}': {current_stage} -> {target}."
-            )
-
-        if target in {"VALIDATED", "APPROVED", "STAGING", "PRODUCTION"}:
-            metrics = m_info.get("metrics")
-            if not isinstance(metrics, dict) or not any(
-                isinstance(metrics.get(k), (int, float)) for k in ("precision", "recall", "f1", "roc_auc", "pr_auc")
-            ):
-                raise LifecycleTransitionError(
-                    f"Cannot transition '{version}' to {target}: evaluation metrics are required."
-                )
-
-        if target in {"STAGING", "PRODUCTION"}:
-            if not self.verify_integrity(version):
-                raise LifecycleTransitionError(
-                    f"Cannot transition '{version}' to {target}: SHA-256 artifact integrity verification failed."
-                )
-            is_compat, compat_msg = check_schema_compatibility(
-                schema_version=m_info.get("schema_version"),
-                feature_contract_version=m_info.get("feature_contract_version"),
-                expected_features=m_info.get("feature_names"),
-                allow_legacy_unversioned=False,
-            )
-            if not is_compat:
-                raise LifecycleTransitionError(
-                    f"Cannot transition '{version}' to {target}: {compat_msg}"
-                )
-            if "preprocessing_version" in m_info:
-                prep_ok, prep_msg = check_preprocessing_compatibility(
-                    m_info.get("preprocessing_version"),
-                    allow_legacy_unversioned=False,
-                )
-                if not prep_ok:
-                    raise LifecycleTransitionError(
-                        f"Cannot transition '{version}' to {target}: {prep_msg}"
-                    )
-
-        if target == "PRODUCTION":
-            return self.promote_model(version)
-
-        m_info["lifecycle_stage"] = target
-        if target == "RETIRED":
-            m_info["status"] = "RETIRED"
-            if meta.get("promoted_version") == version:
-                meta["promoted_version"] = None
-        else:
-            m_info["status"] = "CANDIDATE"
-
-        self._save_metadata(meta)
-        return m_info
-
-    def promote_model(self, version: str) -> dict[str, Any]:
-        """Promote an eligible model version to production after verifying artifact presence."""
-        meta = self._load_metadata()
-        if version not in meta["models"]:
-            raise ModelNotFoundError(f"Version '{version}' not found.")
-
-        m_info = meta["models"][version]
-        if not isinstance(m_info, dict):
-            raise RegistryCorruptedError(f"Metadata for version '{version}' is corrupted.")
-
-        current_stage = self.resolve_lifecycle_stage(m_info)
-        if current_stage in {"TRAINED", "RETIRED"}:
+        allowed_stages = {"RETIRED", "APPROVED", "STAGING", "PRODUCTION"} if allow_retired else {"APPROVED", "STAGING", "PRODUCTION"}
+        if current_stage not in allowed_stages:
             raise LifecycleTransitionError(
                 f"Model '{version}' in stage '{current_stage}' must be VALIDATED/APPROVED before production promotion."
+            )
+
+        metrics = m_info.get("metrics")
+        if not isinstance(metrics, dict) or not any(
+            isinstance(metrics.get(k), (int, float)) for k in ("precision", "recall", "f1", "roc_auc", "pr_auc")
+        ):
+            raise LifecycleTransitionError(
+                f"Cannot promote version '{version}' to PRODUCTION: evaluation metrics are required."
             )
 
         feature_names = m_info.get("feature_names")
@@ -508,7 +483,8 @@ class ModelRegistry:
             raise LifecycleTransitionError(
                 f"Cannot promote version '{version}' to PRODUCTION: {compat_msg}"
             )
-        if "preprocessing_version" in m_info:
+
+        if "preprocessing_version" in m_info or m_info.get("preprocessor_path") or m_info.get("preprocessor_sha256"):
             prep_ok, prep_msg = check_preprocessing_compatibility(
                 m_info.get("preprocessing_version"),
                 allow_legacy_unversioned=False,
@@ -518,18 +494,14 @@ class ModelRegistry:
                     f"Cannot promote version '{version}' to PRODUCTION: {prep_msg}"
                 )
 
-        art_path = self._resolve_artifact_path(m_info)
-        if not art_path.exists():
-            raise FileNotFoundError(f"Cannot promote version '{version}': artifact file is missing.")
+        integrity_ok, integrity_msg = self._verify_entry_integrity(m_info)
+        if not integrity_ok:
+            if "missing" in integrity_msg and "checksum" not in integrity_msg and integrity_exc_cls is RegistryCorruptedError:
+                raise FileNotFoundError(f"Cannot promote version '{version}': {integrity_msg}")
+            raise integrity_exc_cls(f"Cannot promote version '{version}': {integrity_msg}")
 
-        expected_hash = m_info.get("sha256")
-        if isinstance(expected_hash, str) and expected_hash.strip():
-            actual_hash = compute_file_sha256(art_path)
-            if not hmac.compare_digest(actual_hash, expected_hash.strip()):
-                raise RegistryCorruptedError(
-                    f"Cannot promote version '{version}': SHA-256 checksum verification failed."
-                )
-
+    @staticmethod
+    def _activate_production_version(meta: dict[str, Any], version: str) -> dict[str, Any]:
         for v, info in meta["models"].items():
             if isinstance(info, dict):
                 if v == version:
@@ -540,7 +512,124 @@ class ModelRegistry:
                     info["status"] = "CANDIDATE"
                     if was_promoted:
                         info["lifecycle_stage"] = "RETIRED"
-
         meta["promoted_version"] = version
-        self._save_metadata(meta)
         return meta["models"][version]
+
+    def transition_lifecycle(self, version: str, target_stage: str) -> dict[str, Any]:
+        """Transition a model version along the validated lifecycle inside an exclusive lock."""
+        target = target_stage.strip().upper()
+        if target not in LIFECYCLE_STAGES:
+            raise LifecycleTransitionError(
+                f"Invalid lifecycle stage '{target_stage}'. Must be one of {LIFECYCLE_STAGES}."
+            )
+
+        with self._metadata_transaction() as meta:
+            if version not in meta["models"]:
+                raise ModelNotFoundError(f"Version '{version}' not found.")
+
+            m_info = meta["models"][version]
+            if not isinstance(m_info, dict):
+                raise RegistryCorruptedError(f"Metadata for version '{version}' is corrupted.")
+
+            current_stage = self.resolve_lifecycle_stage(m_info)
+            if current_stage != target and target not in _ALLOWED_LIFECYCLE_TRANSITIONS.get(current_stage, set()):
+                raise LifecycleTransitionError(
+                    f"Invalid lifecycle transition for '{version}': {current_stage} -> {target}."
+                )
+
+            if target in {"VALIDATED", "APPROVED", "STAGING"}:
+                metrics = m_info.get("metrics")
+                if not isinstance(metrics, dict) or not any(
+                    isinstance(metrics.get(k), (int, float)) for k in ("precision", "recall", "f1", "roc_auc", "pr_auc")
+                ):
+                    raise LifecycleTransitionError(
+                        f"Cannot transition '{version}' to {target}: evaluation metrics are required."
+                    )
+
+            if target == "STAGING":
+                integrity_ok, integrity_msg = self._verify_entry_integrity(m_info)
+                if not integrity_ok:
+                    raise LifecycleTransitionError(
+                        f"Cannot transition '{version}' to {target}: {integrity_msg}"
+                    )
+                is_compat, compat_msg = check_schema_compatibility(
+                    schema_version=m_info.get("schema_version"),
+                    feature_contract_version=m_info.get("feature_contract_version"),
+                    expected_features=m_info.get("feature_names"),
+                    allow_legacy_unversioned=False,
+                )
+                if not is_compat:
+                    raise LifecycleTransitionError(
+                        f"Cannot transition '{version}' to {target}: {compat_msg}"
+                    )
+                if "preprocessing_version" in m_info or m_info.get("preprocessor_path") or m_info.get("preprocessor_sha256"):
+                    prep_ok, prep_msg = check_preprocessing_compatibility(
+                        m_info.get("preprocessing_version"),
+                        allow_legacy_unversioned=False,
+                    )
+                    if not prep_ok:
+                        raise LifecycleTransitionError(
+                            f"Cannot transition '{version}' to {target}: {prep_msg}"
+                        )
+
+            if target == "PRODUCTION":
+                self._validate_production_candidate(
+                    m_info,
+                    version,
+                    allow_retired=False,
+                    integrity_exc_cls=LifecycleTransitionError,
+                )
+                activated = self._activate_production_version(meta, version)
+                self._write_metadata_unlocked(meta)
+                return activated
+
+            m_info["lifecycle_stage"] = target
+            if target == "RETIRED":
+                m_info["status"] = "RETIRED"
+                if meta.get("promoted_version") == version:
+                    meta["promoted_version"] = None
+            else:
+                m_info["status"] = "CANDIDATE"
+
+            self._write_metadata_unlocked(meta)
+            return m_info
+
+    def promote_model(self, version: str) -> dict[str, Any]:
+        """Promote an eligible model version to production after full integrity and compatibility checks."""
+        with self._metadata_transaction() as meta:
+            if version not in meta["models"]:
+                raise ModelNotFoundError(f"Version '{version}' not found.")
+
+            m_info = meta["models"][version]
+            if not isinstance(m_info, dict):
+                raise RegistryCorruptedError(f"Metadata for version '{version}' is corrupted.")
+
+            self._validate_production_candidate(
+                m_info,
+                version,
+                allow_retired=False,
+                integrity_exc_cls=RegistryCorruptedError,
+            )
+            activated = self._activate_production_version(meta, version)
+            self._write_metadata_unlocked(meta)
+            return activated
+
+    def rollback_model(self, target_version: str) -> dict[str, Any]:
+        """Safely roll back production to a validated, integrity-verified target model version."""
+        with self._metadata_transaction() as meta:
+            if target_version not in meta["models"]:
+                raise ModelNotFoundError(f"Version '{target_version}' not found.")
+
+            m_info = meta["models"][target_version]
+            if not isinstance(m_info, dict):
+                raise RegistryCorruptedError(f"Metadata for version '{target_version}' is corrupted.")
+
+            self._validate_production_candidate(
+                m_info,
+                target_version,
+                allow_retired=True,
+                integrity_exc_cls=RegistryCorruptedError,
+            )
+            activated = self._activate_production_version(meta, target_version)
+            self._write_metadata_unlocked(meta)
+            return activated
