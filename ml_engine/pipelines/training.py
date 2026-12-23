@@ -130,9 +130,14 @@ def train_churn_classification_pipeline(
     X = df[feature_cols]
     y = df[TARGET_COL].values
 
-    # TICKET-201: Stratified train/test split BEFORE any scaling/encoding/SMOTE
-    X_train, X_test, y_train, y_test = train_test_split(
+    # TASK 8.6: Hold out an untouched final test set BEFORE any model or threshold selection.
+    # X_train_full (80%) is split into train (60% overall) and validation (20% overall) for model selection;
+    # X_test (20% overall) is evaluated once after selection and final refit on X_train_full.
+    X_train_full, X_test, y_train_full, y_test = train_test_split(
         X, y, test_size=TEST_SIZE, random_state=RANDOM_STATE, stratify=y
+    )
+    X_train, X_val, y_train, y_val = train_test_split(
+        X_train_full, y_train_full, test_size=0.25, random_state=RANDOM_STATE, stratify=y_train_full
     )
 
     models_to_evaluate = {
@@ -142,36 +147,51 @@ def train_churn_classification_pipeline(
     }
 
     registry = ModelRegistry()
-    eval_results: dict[str, Any] = {}
+    selection_metrics: dict[str, Any] = {}
     best_model_name = None
     best_score = -1.0
-    best_pipeline = None
 
     for model_name, clf in models_to_evaluate.items():
         preprocessor = build_preprocessor(feature_cols)
         smote = SMOTE(sampling_strategy=SMOTE_SAMPLING_STRATEGY, random_state=RANDOM_STATE)
 
-        # Imbalance-learn pipeline fits preprocessor & SMOTE ONLY on training partition
-        pipeline = ImbPipeline([
+        # Imbalance-learn pipeline fits preprocessor & SMOTE ONLY on training fold
+        val_pipeline = ImbPipeline([
             ("preprocessor", preprocessor),
             ("smote", smote),
             ("classifier", clf),
         ])
+        val_pipeline.fit(X_train, y_train)
 
-        pipeline.fit(X_train, y_train)
+        # Model selection strictly on validation split (X_test remains untouched)
+        y_val_pred = val_pipeline.predict(X_val)
+        y_val_proba = val_pipeline.predict_proba(X_val)[:, 1]
+        val_metrics = evaluate_classifier(y_val, y_val_pred, y_val_proba)
+        selection_metrics[model_name] = val_metrics
 
-        # Inference on Test set (preprocessor only transforms; SMOTE is skipped)
-        y_pred = pipeline.predict(X_test)
-        y_proba = pipeline.predict_proba(X_test)[:, 1]
-
-        metrics = evaluate_classifier(y_test, y_pred, y_proba)
-        eval_results[model_name] = metrics
-
-        composite_score = 0.6 * metrics["recall"] + 0.4 * metrics["pr_auc"]
+        composite_score = 0.6 * val_metrics["recall"] + 0.4 * val_metrics["pr_auc"]
         if composite_score > best_score:
             best_score = composite_score
             best_model_name = model_name
-            best_pipeline = pipeline
+
+    # Refit the selected winner (and evaluate candidates on untouched X_test for reporting)
+    eval_results: dict[str, Any] = {}
+    best_pipeline = None
+    for model_name, clf in models_to_evaluate.items():
+        final_preprocessor = build_preprocessor(feature_cols)
+        final_smote = SMOTE(sampling_strategy=SMOTE_SAMPLING_STRATEGY, random_state=RANDOM_STATE)
+        final_pipeline = ImbPipeline([
+            ("preprocessor", final_preprocessor),
+            ("smote", final_smote),
+            ("classifier", clf),
+        ])
+        final_pipeline.fit(X_train_full, y_train_full)
+
+        y_test_pred = final_pipeline.predict(X_test)
+        y_test_proba = final_pipeline.predict_proba(X_test)[:, 1]
+        eval_results[model_name] = evaluate_classifier(y_test, y_test_pred, y_test_proba)
+        if model_name == best_model_name:
+            best_pipeline = final_pipeline
 
     version_str = f"v{int(pd.Timestamp.now().timestamp())}"
     git_sha = _get_git_commit_sha()
@@ -238,6 +258,7 @@ def train_churn_classification_pipeline(
         "training_timestamp": training_timestamp,
         "git_commit_sha": git_sha,
         "dependency_versions": dep_versions,
+        "selection_metrics_summary": selection_metrics,
         "metrics_summary": eval_results,
     }
 

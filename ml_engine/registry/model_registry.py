@@ -7,9 +7,16 @@ from datetime import datetime, timezone
 import hashlib
 import hmac
 import json
+import os
 from pathlib import Path
+import tempfile
 from typing import Any
 import joblib
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
 from ml_engine.config import BASE_DIR, MODEL_REGISTRY_DIR
 from ml_engine.schema import (
     FEATURE_CONTRACT_VERSION,
@@ -104,8 +111,43 @@ class ModelRegistry:
         return meta
 
     def _save_metadata(self, meta: dict[str, Any]):
-        with open(self.metadata_file, "w", encoding="utf-8") as f:
-            json.dump(meta, f, indent=2)
+        self.registry_dir.mkdir(parents=True, exist_ok=True)
+        lock_path = self.registry_dir / ".registry_metadata.lock"
+        tmp_path: str | None = None
+        lock_fd = None
+        try:
+            lock_fd = open(lock_path, "a+", encoding="utf-8")
+            if fcntl is not None:
+                fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX)
+
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=self.registry_dir,
+                prefix=".registry_metadata_",
+                suffix=".tmp",
+                delete=False,
+            ) as tmp_file:
+                tmp_path = tmp_file.name
+                json.dump(meta, tmp_file, indent=2)
+                tmp_file.flush()
+                os.fsync(tmp_file.fileno())
+
+            os.replace(tmp_path, self.metadata_file)
+            tmp_path = None
+        except Exception as exc:
+            if tmp_path is not None:
+                Path(tmp_path).unlink(missing_ok=True)
+            raise RegistryCorruptedError(
+                f"Failed to persist model registry metadata safely ({type(exc).__name__})."
+            ) from exc
+        finally:
+            if lock_fd is not None:
+                try:
+                    if fcntl is not None:
+                        fcntl.flock(lock_fd.fileno(), fcntl.LOCK_UN)
+                finally:
+                    lock_fd.close()
 
     def _serialize_artifact_path(self, path: Path) -> str:
         """Persist application-relative paths when inside BASE_DIR to remain portable across hosts/containers."""
