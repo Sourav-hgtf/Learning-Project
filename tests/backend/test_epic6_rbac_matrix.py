@@ -5,34 +5,55 @@ Validates exact HTTP 200 / 403 status code responses across Executive, Retention
 
 from fastapi.testclient import TestClient
 import pytest
+from backend.app.db.session import get_db
 from backend.app.main import app
+from tests.test_support import (
+    TEST_USER_BY_ROLE,
+    create_isolated_sqlite_db,
+    seed_synthetic_customer_and_segment_data,
+)
 
 client = TestClient(app)
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _isolated_epic6_db(tmp_path_factory):
+    db_path = tmp_path_factory.mktemp("epic6") / "epic6_rbac.db"
+    test_engine, TestingSessionLocal = create_isolated_sqlite_db(db_path)
+    db = TestingSessionLocal()
+    try:
+        cids = seed_synthetic_customer_and_segment_data(db, prefix="EPIC6")
+    finally:
+        db.close()
+
+    def _override_get_db():
+        s = TestingSessionLocal()
+        try:
+            yield s
+        finally:
+            s.close()
+
+    app.dependency_overrides[get_db] = _override_get_db
+    try:
+        yield cids[0]
+    finally:
+        app.dependency_overrides.pop(get_db, None)
+        test_engine.dispose()
+
+
 def get_token_for_role(role: str) -> str:
     """Helper to authenticate and retrieve a role-specific JWT bearer token."""
-    role_credentials = {
-        "Executive": ("executive@telecom.com", "Password123!"),
-        "RetentionManager": ("manager@telecom.com", "ManagerPassword123!"),
-        "Analyst": ("analyst@telecom.com", "AnalystPassword123!"),
-        "Admin": ("samalsouravranjan@gmail.com", "SriSourav207"),
-    }
-    email, password = role_credentials[role]
+    u = TEST_USER_BY_ROLE[role]
+    email, password = u["email"], u["password"]
     res = client.post("/api/v1/auth/login", json={"email": email, "password": password})
     assert res.status_code == 200, f"Login failed for {role} ({email}): {res.status_code} {res.text}"
     return res.json()["access_token"]
 
 
 @pytest.fixture(scope="module")
-def first_customer_id():
-    """Retrieve a valid customer ID for detail tests."""
-    token = get_token_for_role("Admin")
-    headers = {"Authorization": f"Bearer {token}"}
-    res = client.get("/api/v1/customers?page=1&page_size=1", headers=headers)
-    items = res.json()["items"]
-    assert len(items) > 0
-    return items[0]["customer_id"]
+def first_customer_id(_isolated_epic6_db):
+    """Return the synthetic customer ID seeded for RBAC detail and action tests."""
+    return _isolated_epic6_db
 
 
 # Role matrix test cases: (role, endpoint_func_name, expected_status)
@@ -100,12 +121,33 @@ MATRIX_CASES = [
 
 
 @pytest.mark.parametrize("role,action_key,expected_status", MATRIX_CASES)
-def test_rbac_permission_matrix(role, action_key, expected_status, first_customer_id):
+def test_rbac_permission_matrix(role, action_key, expected_status, first_customer_id, tmp_path, monkeypatch):
+    import json
+    from pathlib import Path
+    import shutil
+    from ml_engine.registry.model_registry import ModelRegistry
+
     token = get_token_for_role(role)
     headers = {"Authorization": f"Bearer {token}"}
     cid = first_customer_id
 
-    if action_key == "get_customers":
+    if action_key == "promote_model":
+        src_dir = Path("data/models")
+        reg_dir = tmp_path / "models"
+        reg_dir.mkdir(parents=True, exist_ok=True)
+        src_meta = json.loads((src_dir / "registry_metadata.json").read_text(encoding="utf-8"))
+        entry = dict(src_meta["models"]["v1797987825"])
+        for key in ("artifact_path", "preprocessor_path"):
+            fname = Path(entry[key]).name
+            shutil.copy2(src_dir / fname, reg_dir / fname)
+            entry[key] = str(reg_dir / fname)
+        (reg_dir / "registry_metadata.json").write_text(
+            json.dumps({"models": {"v1797987825": entry}, "promoted_version": None}, indent=2),
+            encoding="utf-8",
+        )
+        monkeypatch.setattr("backend.app.api.v1.models.ModelRegistry", lambda: ModelRegistry(registry_dir=reg_dir))
+        res = client.post("/api/v1/models/promote/v1797987825", headers=headers)
+    elif action_key == "get_customers":
         res = client.get("/api/v1/customers?page=1&page_size=5", headers=headers)
     elif action_key == "get_customer_detail_standard":
         res = client.get(f"/api/v1/customers/{cid}", headers=headers)
@@ -117,9 +159,8 @@ def test_rbac_permission_matrix(role, action_key, expected_status, first_custome
         res = client.get("/api/v1/segments", headers=headers)
     elif action_key == "get_model_metrics":
         res = client.get("/api/v1/models/metrics", headers=headers)
-    elif action_key == "promote_model":
-        res = client.post("/api/v1/models/promote/v1788203728", headers=headers)
     elif action_key == "trigger_scoring_job":
+        monkeypatch.setattr("backend.app.api.v1.scoring._execute_scoring_task", lambda *args, **kwargs: None)
         res = client.post("/api/v1/scoring-jobs", json={"job_type": "BATCH_SCORING", "force_ingestion": False}, headers=headers)
     elif action_key == "export_csv":
         res = client.get("/api/v1/export/customers", headers=headers)

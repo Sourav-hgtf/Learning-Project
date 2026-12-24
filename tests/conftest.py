@@ -12,14 +12,14 @@ from backend.app.db.base import Base
 from backend.app.db.session import engine
 from backend.app.core.rate_limiter import _default_store
 from backend.app.core.security import create_access_token
-from backend.scripts.seed_users import seed_database_users
+from tests.test_support import TEST_USER_BY_ROLE, seed_test_users
 
 
 @pytest.fixture(scope="session", autouse=True)
 def initialize_test_database():
-    """Ensure database tables and seed users are initialized before test execution."""
+    """Ensure database tables and synthetic test users are initialized before test execution."""
     Base.metadata.create_all(bind=engine)
-    seed_database_users()
+    seed_test_users()
 
 
 @pytest.fixture(autouse=True)
@@ -33,26 +33,29 @@ def reset_rate_limit_counters():
 
 @pytest.fixture
 def admin_headers():
-    """Return Authorization headers for Admin user."""
+    """Return Authorization headers for synthetic Admin test user."""
+    u = TEST_USER_BY_ROLE["Admin"]
     token = create_access_token(
-        subject={"sub": "usr-admin-001", "email": "admin@telecom.com", "role": "Admin"}
+        subject={"sub": u["id"], "email": u["email"], "role": u["role"]}
     )
     return {"Authorization": f"Bearer {token}"}
 
 
 @pytest.fixture
 def analyst_headers():
-    """Return Authorization headers for Analyst user."""
+    """Return Authorization headers for synthetic Analyst test user."""
+    u = TEST_USER_BY_ROLE["Analyst"]
     token = create_access_token(
-        subject={"sub": "usr-analyst-003", "email": "analyst@telecom.com", "role": "Analyst"}
+        subject={"sub": u["id"], "email": u["email"], "role": u["role"]}
     )
     return {"Authorization": f"Bearer {token}"}
 
 
 @pytest.fixture
 def manager_headers():
-    """Return Authorization headers for RetentionManager user."""
+    """Return Authorization headers for synthetic RetentionManager test user."""
+    u = TEST_USER_BY_ROLE["RetentionManager"]
     token = create_access_token(
-        subject={"sub": "usr-retention-002", "email": "manager@telecom.com", "role": "RetentionManager"}
+        subject={"sub": u["id"], "email": u["email"], "role": u["role"]}
     )
     return {"Authorization": f"Bearer {token}"}

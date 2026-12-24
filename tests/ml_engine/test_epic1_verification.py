@@ -6,9 +6,25 @@ import sqlite3
 import pandas as pd
 import pytest
 
+from ml_engine.pipelines import dataset_registry as dataset_registry_mod
+from ml_engine.pipelines import ingestion as ingestion_mod
 from ml_engine.pipelines.data_quality import DataValidationError, validate_and_filter_raw_data
 from ml_engine.pipelines.feature_engineering import compute_derived_features, get_feature_definitions
 from ml_engine.pipelines.ingestion import run_batch_ingestion
+
+
+@pytest.fixture(autouse=True)
+def _isolate_epic1_io(tmp_path, monkeypatch):
+    iso_processed = tmp_path / "processed"
+    iso_processed.mkdir(parents=True, exist_ok=True)
+    iso_reg_file = tmp_path / "dataset_registry.json"
+    monkeypatch.setattr(ingestion_mod, "PROCESSED_DATA_DIR", iso_processed)
+    monkeypatch.setattr(dataset_registry_mod, "_REGISTRY_FILE", iso_reg_file)
+    monkeypatch.setattr(
+        ingestion_mod,
+        "DatasetRegistry",
+        lambda registry_file=iso_reg_file: dataset_registry_mod.DatasetRegistry(registry_file=registry_file),
+    )
 
 
 def test_ticket_101_ingestion_malformed_rows_handling(tmp_path):
@@ -38,8 +54,8 @@ def test_ticket_101_ingestion_malformed_rows_handling(tmp_path):
     # Execute ingestion run
     summary = run_batch_ingestion(raw_usage_path=raw_csv, db_path=db_out, schedule_type="on_demand")
 
-    # Assert batch completed successfully, isolating the malformed row
-    assert summary["status"] == "SUCCESS"
+    # Assert batch completed with partial success, isolating the malformed row
+    assert summary["status"] == "PARTIAL_SUCCESS"
     assert summary["rows_received"] == 2
     assert summary["rows_ingested"] == 1
     assert summary["malformed_rows_filtered"] == 1

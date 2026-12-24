@@ -39,7 +39,7 @@ from backend.app.db.repositories.scoring_run_repo import ScoringRunRepository
 from backend.app.db.session import engine, get_db
 from backend.app.main import app
 from backend.app.services import scoring_service
-from backend.scripts.seed_users import seed_database_users
+from tests.test_support import TEST_USER_BY_ROLE, seed_test_users
 from ml_engine.pipelines.inference import ProductionInferenceService
 from ml_engine.registry.model_registry import ModelRegistry
 
@@ -49,7 +49,7 @@ client = TestClient(app)
 @pytest.fixture(autouse=True)
 def ensure_pg_schema():
     Base.metadata.create_all(bind=engine)
-    seed_database_users()
+    seed_test_users()
     yield
 
 
@@ -415,10 +415,10 @@ def test_9_10_11_14_historical_apis_pagination_filtering_and_rbac(isolated_db):
     s.add(
         User(
             id="usr-admin-001",
-            email="samalsouravranjan@gmail.com",
-            username="sourav",
+            email=TEST_USER_BY_ROLE["Admin"]["email"],
+            username=TEST_USER_BY_ROLE["Admin"]["username"],
             full_name="Admin",
-            password_hash=get_password_hash("SriSourav207"),
+            password_hash=get_password_hash(TEST_USER_BY_ROLE["Admin"]["password"]),
             role="Admin",
             is_active=True,
         )
@@ -427,7 +427,7 @@ def test_9_10_11_14_historical_apis_pagination_filtering_and_rbac(isolated_db):
     s.close()
 
     admin_token = create_access_token(
-        subject={"sub": "usr-admin-001", "email": "samalsouravranjan@gmail.com", "role": "Admin"}
+        subject={"sub": "usr-admin-001", "email": TEST_USER_BY_ROLE["Admin"]["email"], "role": "Admin"}
     )
     headers = {"Authorization": f"Bearer {admin_token}"}
 

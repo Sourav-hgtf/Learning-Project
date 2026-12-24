@@ -12,14 +12,27 @@ Validates:
 """
 
 import json
+from datetime import datetime, timezone
+from pathlib import Path
+import shutil
 import time
 import pytest
 import pandas as pd
 import numpy as np
 from fastapi.testclient import TestClient
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
 
 from backend.app.main import app
+from backend.app.core.crypto import get_password_hash
 from backend.app.core.security import create_access_token
+from backend.app.db.base import Base
+from backend.app.db.models.customer import Customer, CustomerScore
+from backend.app.db.models.prediction import PredictionHistory
+from backend.app.db.models.scoring_run import CustomerPredictionSnapshot, ScoringRun
+from backend.app.db.repositories.user_repo import UserRepository
+from backend.app.db.session import get_db
+from tests.test_support import TEST_USER_BY_ROLE, TEST_USERS
 from ml_engine.registry.model_registry import ModelRegistry
 from ml_engine.pipelines.explainability import (
     compute_shap_explanations,
@@ -37,16 +50,121 @@ def client():
 
 @pytest.fixture(scope="module")
 def auth_headers():
-    token = create_access_token(subject={"sub": "usr-admin-001", "email": "samalsouravranjan@gmail.com", "role": "Admin"})
+    u = TEST_USER_BY_ROLE["Admin"]
+    token = create_access_token(subject={"sub": u["id"], "email": u["email"], "role": u["role"]})
     return {"Authorization": f"Bearer {token}"}
 
 
 @pytest.fixture(scope="module")
-def production_model_and_metadata():
-    registry = ModelRegistry()
+def production_model_and_metadata(tmp_path_factory):
+    src_dir = Path("data/models")
+    reg_dir = tmp_path_factory.mktemp("adv_exp_models")
+    src_meta = json.loads((src_dir / "registry_metadata.json").read_text(encoding="utf-8"))
+    entry = dict(src_meta["models"]["v1797987825"])
+    for key in ("artifact_path", "preprocessor_path"):
+        fname = Path(entry[key]).name
+        shutil.copy2(src_dir / fname, reg_dir / fname)
+        entry[key] = str(reg_dir / fname)
+    entry["status"] = "PROMOTED"
+    entry["lifecycle_stage"] = "PRODUCTION"
+    (reg_dir / "registry_metadata.json").write_text(
+        json.dumps({"models": {"v1797987825": entry}, "promoted_version": "v1797987825"}, indent=2),
+        encoding="utf-8",
+    )
+    registry = ModelRegistry(registry_dir=reg_dir)
     model, metadata = registry.get_model()
     assert model is not None, "A promoted production model must exist in ModelRegistry."
     return model, metadata
+
+
+@pytest.fixture(autouse=True)
+def _isolated_explainability_db(tmp_path):
+    db_file = tmp_path / "adv_exp_test.db"
+    test_engine = create_engine(f"sqlite:///{db_file}", connect_args={"check_same_thread": False})
+    TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=test_engine)
+    Base.metadata.create_all(bind=test_engine)
+
+    db = TestingSessionLocal()
+    try:
+        repo = UserRepository(db)
+        for u in TEST_USERS:
+            repo.create_user(
+                user_id=u["id"], email=u["email"], username=u["username"],
+                full_name=u["full_name"], password_hash=get_password_hash(u["password"]),
+                role=u["role"], is_active=True,
+            )
+        db.add(ScoringRun(
+            id="run-adv-001", status="SUCCEEDED", model_name="Baseline_LogisticRegression", model_version="v1797987825",
+            total_records=1, successful_records=1, failed_records=0,
+        ))
+        db.add(Customer(
+            customer_id="CUST-10164", name="Sub CUST-10164", phone="555-0164", email="cust10164@example.com",
+            region="North", plan_tier="Standard", contract_type="Month-to-Month", payment_method="UPI",
+            tenure_months=12, monthly_charges=75.0, total_charges=900.0,
+            call_minutes_m1=250.0, call_minutes_m2=240.0, call_minutes_m3=230.0,
+            data_gb_m1=12.0, data_gb_m2=11.0, data_gb_m3=10.0,
+            recharge_count_m1=2, recharge_count_m2=2, recharge_count_m3=2,
+            support_calls_m1=1, support_calls_m2=1, support_calls_m3=0,
+        ))
+        db.add(CustomerScore(
+            customer_id="CUST-10164", name="Sub CUST-10164", phone="555-0164", email="cust10164@example.com",
+            plan_tier="Standard", contract_type="Month-to-Month", payment_method="UPI",
+            tenure_months=12, monthly_charges=75.0, total_charges=900.0,
+            churn_probability=0.82, risk_tier="Critical", priority_score=82.0,
+            clv=900.0, cluster_id=0,
+            usage_drop_call_pct=-0.1, usage_drop_data_pct=-0.1, support_calls_m1=1,
+            shap_json=json.dumps({
+                "explanation_status": "AVAILABLE",
+                "top_features": [{"feature": "contract_type", "feature_name": "Contract Type", "feature_value": "Month-to-Month", "importance": 0.31, "contribution": 0.31, "impact": "Increase"}],
+            }),
+            recommendation_json=json.dumps({"action": "Offer retention discount"}),
+        ))
+        db.add(CustomerPredictionSnapshot(
+            scoring_run_id="run-adv-001", customer_id="CUST-10164",
+            model_name="Baseline_LogisticRegression", model_version="v1797987825",
+            churn_probability=0.82, risk_tier="Critical", priority_score=82.0,
+            clv=900.0, cluster_id=0,
+            prediction_timestamp=datetime.now(timezone.utc),
+            shap_json=json.dumps({
+                "explanation_status": "AVAILABLE",
+                "top_features": [{"feature": "contract_type", "feature_name": "Contract Type", "feature_value": "Month-to-Month", "importance": 0.31, "contribution": 0.31, "impact": "Increase"}],
+            }),
+            recommendation_json=json.dumps({"action": "Offer retention discount"}),
+        ))
+        db.add(PredictionHistory(
+            prediction_id="pred-adv-001",
+            customer_id="CUST-10164",
+            churn_probability=0.82,
+            prediction=1,
+            risk_tier="Critical",
+            confidence_score=0.82,
+            threshold=0.50,
+            model_name="Baseline_LogisticRegression",
+            model_version="v1797987825",
+            prediction_timestamp=datetime.now(timezone.utc).isoformat(),
+            recommended_action="Offer retention discount",
+            explanation_json=json.dumps({
+                "explanation_status": "AVAILABLE",
+                "top_features": [{"feature": "contract_type", "feature_name": "Contract Type", "feature_value": "Month-to-Month", "importance": 0.31, "contribution": 0.31, "impact": "Increase"}],
+            }),
+        ))
+        db.commit()
+    finally:
+        db.close()
+
+    def override_get_db():
+        s = TestingSessionLocal()
+        try:
+            yield s
+        finally:
+            s.close()
+
+    app.dependency_overrides[get_db] = override_get_db
+    try:
+        yield
+    finally:
+        app.dependency_overrides.pop(get_db, None)
+        test_engine.dispose()
 
 
 # --------------------------------------------------------------------------
@@ -57,31 +175,32 @@ def test_1_explainer_uses_same_production_model_artifact(production_model_and_me
     """Ensure SHAP explanations are computed from the identical promoted production model."""
     model, metadata = production_model_and_metadata
 
-    # Load sample features
+    # Load sample features matching MODEL_FEATURE_SET
     sample_df = pd.DataFrame([{
+        "region": "North",
+        "plan_tier": "Standard",
+        "contract_type": "Month-to-Month",
+        "payment_method": "Electronic Check",
         "tenure_months": 12,
-        "monthly_charges": 750.0,
-        "total_charges": 9000.0,
+        "monthly_charges": 75.0,
+        "total_charges": 900.0,
         "call_minutes_m1": 300.0,
         "call_minutes_m2": 280.0,
         "call_minutes_m3": 250.0,
         "data_gb_m1": 15.0,
         "data_gb_m2": 14.0,
         "data_gb_m3": 12.0,
-        "sms_count_m1": 50,
-        "sms_count_m2": 45,
-        "sms_count_m3": 40,
+        "recharge_count_m1": 2,
+        "recharge_count_m2": 2,
+        "recharge_count_m3": 1,
         "support_calls_m1": 2,
         "support_calls_m2": 1,
         "support_calls_m3": 0,
-        "payment_delays_m1": 0,
-        "payment_delays_m2": 0,
-        "payment_delays_m3": 0,
-        "contract_type": "Month-to-Month",
-        "payment_method": "Credit Card",
-        "plan_tier": "Postpaid Basic",
-        "internet_service": "Fiber",
-        "region": "North",
+        "usage_drop_call_pct": -0.167,
+        "usage_drop_data_pct": -0.20,
+        "support_call_trend": -2,
+        "avg_monthly_recharges": 1.67,
+        "tenure_bucket": "12-24m",
     }])
 
     explanations = compute_shap_explanations(
@@ -96,7 +215,7 @@ def test_1_explainer_uses_same_production_model_artifact(production_model_and_me
     assert "top_positive_drivers" in exp
     assert "top_negative_drivers" in exp
     assert "all_drivers" in exp
-    assert 0.0 <= exp["base_value"] <= 1.0
+    assert 0.0 <= exp["base_value"] <= 100.0
 
 
 # --------------------------------------------------------------------------

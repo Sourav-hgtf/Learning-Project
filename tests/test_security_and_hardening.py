@@ -24,7 +24,7 @@ client = TestClient(app)
 
 @pytest.fixture
 def admin_headers():
-    token = create_access_token(subject={"sub": "usr-admin-001", "email": "samalsouravranjan@gmail.com", "role": "Admin"})
+    token = create_access_token(subject={"sub": "usr-test-admin-001", "email": "test-admin@example.com", "role": "Admin"})
     return {"Authorization": f"Bearer {token}"}
 
 
@@ -61,8 +61,34 @@ def test_2_correlation_and_request_id_headers():
     assert res_custom.headers.get("X-Correlation-ID") == custom_id
 
 
-def test_3_liveness_and_readiness_probes():
+def _isolated_valid_registry(tmp_path):
+    import json
+    from pathlib import Path
+    import shutil
+
+    src_dir = Path("data/models")
+    reg_dir = tmp_path / "models"
+    reg_dir.mkdir(parents=True, exist_ok=True)
+    src_meta = json.loads((src_dir / "registry_metadata.json").read_text(encoding="utf-8"))
+    entry = dict(src_meta["models"]["v1797987825"])
+    for key in ("artifact_path", "preprocessor_path"):
+        fname = Path(entry[key]).name
+        shutil.copy2(src_dir / fname, reg_dir / fname)
+        entry[key] = str(reg_dir / fname)
+    entry["status"] = "PROMOTED"
+    entry["lifecycle_stage"] = "PRODUCTION"
+    (reg_dir / "registry_metadata.json").write_text(
+        json.dumps({"models": {"v1797987825": entry}, "promoted_version": "v1797987825"}, indent=2),
+        encoding="utf-8",
+    )
+    return ModelRegistry(registry_dir=reg_dir)
+
+
+def test_3_liveness_and_readiness_probes(tmp_path, monkeypatch):
     """TEST 3: /health (liveness) and /ready (readiness) probe endpoints return operational status."""
+    iso_reg = _isolated_valid_registry(tmp_path)
+    monkeypatch.setattr("backend.app.api.v1.health.ModelRegistry", lambda: iso_reg)
+
     res_health = client.get("/health")
     assert res_health.status_code == 200
     data_health = res_health.json()
@@ -152,9 +178,9 @@ def test_8_rbac_authorization_matrix(admin_headers, analyst_headers):
     assert "Access denied" in res_analyst.json()["detail"]
 
 
-def test_9_model_registry_artifact_integrity_verification():
+def test_9_model_registry_artifact_integrity_verification(tmp_path):
     """TEST 9: ModelRegistry securely validates artifact SHA-256 hashes against registry metadata."""
-    registry = ModelRegistry()
+    registry = _isolated_valid_registry(tmp_path)
     active_info = registry.get_active_model_info()
 
     # Valid artifact hash matches

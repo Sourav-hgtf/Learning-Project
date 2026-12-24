@@ -42,7 +42,7 @@ def _sha256_file(path) -> str:
 @pytest.fixture
 def auth_headers():
     token = create_access_token(
-        subject={"sub": "usr-admin-001", "email": "samalsouravranjan@gmail.com", "role": "Admin"}
+        subject={"sub": "usr-admin-001", "email": "test-admin@example.com", "role": "Admin"}
     )
     return {"Authorization": f"Bearer {token}"}
 
@@ -60,7 +60,7 @@ def attribution_env(tmp_path, monkeypatch):
         db.add(
             User(
                 id="usr-admin-001",
-                email="samalsouravranjan@gmail.com",
+                email="test-admin@example.com",
                 username="admin",
                 full_name="Admin User",
                 password_hash="not-used-in-token-test",

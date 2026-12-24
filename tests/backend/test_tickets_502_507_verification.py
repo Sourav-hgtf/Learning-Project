@@ -1,23 +1,46 @@
 """Test suite verifying Backend Tickets 502-507 (API endpoints, ML/Business integration & OpenAPI schema)."""
 
 from fastapi.testclient import TestClient
+import pytest
+from backend.app.db.session import get_db
 from backend.app.main import app
+from tests.test_support import (
+    TEST_USER_BY_ROLE,
+    create_isolated_sqlite_db,
+    seed_synthetic_customer_and_segment_data,
+)
 
 client = TestClient(app)
 
 
+@pytest.fixture(autouse=True)
+def _isolated_tickets_db(tmp_path):
+    test_engine, TestingSessionLocal = create_isolated_sqlite_db(tmp_path / "tickets_502_507.db")
+    db = TestingSessionLocal()
+    try:
+        seed_synthetic_customer_and_segment_data(db, prefix="TKT")
+    finally:
+        db.close()
+
+    def _override_get_db():
+        s = TestingSessionLocal()
+        try:
+            yield s
+        finally:
+            s.close()
+
+    app.dependency_overrides[get_db] = _override_get_db
+    try:
+        yield
+    finally:
+        app.dependency_overrides.pop(get_db, None)
+        test_engine.dispose()
+
+
 def get_auth_token(role: str = "Admin") -> str:
     """Utility helper to fetch a JWT token for testing."""
-    role_email_map = {
-        "Admin": ("admin@telecom.com", "AdminPassword123!"),
-        "RetentionManager": ("manager@telecom.com", "ManagerPassword123!"),
-        "Analyst": ("analyst@telecom.com", "AnalystPassword123!"),
-        "ModelManager": ("modelmanager@telecom.com", "ModelPassword123!"),
-        "Operations": ("operations@telecom.com", "OpsPassword123!"),
-        "Viewer": ("viewer@telecom.com", "ViewerPassword123!"),
-        "Executive": ("executive@telecom.com", "Password123!"),
-    }
-    email, password = role_email_map.get(role, (f"{role.lower()}@telecom.com", "Password123!"))
+    u = TEST_USER_BY_ROLE[role]
+    email, password = u["email"], u["password"]
     response = client.post(
         "/api/v1/auth/login",
         json={"email": email, "password": password},
@@ -93,12 +116,13 @@ def test_ticket_505_model_metrics():
     assert "drift_report" in data
 
 
-def test_ticket_506_scoring_job_trigger():
+def test_ticket_506_scoring_job_trigger(monkeypatch):
     """TICKET-506: Test POST /api/v1/scoring-jobs trigger batch scoring."""
+    monkeypatch.setattr("backend.app.api.v1.scoring._execute_scoring_task", lambda *args, **kwargs: None)
     token = get_auth_token("Admin")
     headers = {"Authorization": f"Bearer {token}"}
 
-    payload = {"job_type": "BATCH_SCORING", "force_ingestion": True}
+    payload = {"job_type": "BATCH_SCORING", "force_ingestion": False}
     response = client.post("/api/v1/scoring-jobs", json=payload, headers=headers)
     assert response.status_code == 200
     data = response.json()

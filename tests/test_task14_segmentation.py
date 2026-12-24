@@ -57,13 +57,52 @@ ADMIN_TOKEN: str = ""
 
 
 from backend.app.core.security import create_access_token
+from backend.app.db.session import get_db
+import backend.app.db.session as db_session_mod
+from tests.test_support import (
+    TEST_USER_BY_ROLE,
+    create_isolated_sqlite_db,
+    seed_synthetic_customer_and_segment_data,
+)
 
 
 def get_auth_headers():
+    u = TEST_USER_BY_ROLE["Admin"]
     token = create_access_token(
-        subject={"sub": "usr-admin-001", "email": "admin@telecom.com", "role": "Admin"}
+        subject={"sub": u["id"], "email": u["email"], "role": u["role"]}
     )
     return {"Authorization": f"Bearer {token}"}
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _isolated_task14_db(tmp_path_factory):
+    db_path = tmp_path_factory.mktemp("task14") / "task14_seg.db"
+    test_engine, TestingSessionLocal = create_isolated_sqlite_db(db_path)
+    db = TestingSessionLocal()
+    try:
+        seed_synthetic_customer_and_segment_data(db, prefix="SEG14")
+    finally:
+        db.close()
+
+    def _override_get_db():
+        s = TestingSessionLocal()
+        try:
+            yield s
+        finally:
+            s.close()
+
+    orig_session_local = db_session_mod.SessionLocal
+    orig_db_path = settings.DB_PATH
+    app.dependency_overrides[get_db] = _override_get_db
+    db_session_mod.SessionLocal = TestingSessionLocal
+    settings.DB_PATH = str(db_path)
+    try:
+        yield
+    finally:
+        app.dependency_overrides.pop(get_db, None)
+        db_session_mod.SessionLocal = orig_session_local
+        settings.DB_PATH = orig_db_path
+        test_engine.dispose()
 
 
 
@@ -747,19 +786,27 @@ class TestDataConsistency:
         assert null_pca == 0, f"{null_pca} records have NULL PCA coordinates"
 
     def test_segment_customer_count_matches_db(self, auth_headers):
-        """API-reported segment size must match actual DB count."""
+        """API-reported segment size must match actual database customer_scores count."""
+        from backend.app.db.session import SessionLocal
+        from backend.app.db.models.customer import CustomerScore
+        from sqlalchemy import func
+
         resp = client.get("/api/v1/segments", headers=auth_headers)
         data = resp.json()
-        conn = sqlite3.connect(settings.DB_PATH)
-        for seg in data["segments"]:
-            db_count = pd.read_sql_query(
-                f"SELECT COUNT(*) as cnt FROM customer_scores WHERE cluster_id = {seg['cluster_id']}",
-                conn,
-            )["cnt"].iloc[0]
-            assert seg["size"] == db_count, (
-                f"Segment {seg['cluster_id']} API size {seg['size']} ≠ DB count {db_count}"
-            )
-        conn.close()
+        session = SessionLocal()
+        try:
+            for seg in data["segments"]:
+                db_count = (
+                    session.query(func.count(CustomerScore.customer_id))
+                    .filter(CustomerScore.cluster_id == seg["cluster_id"])
+                    .scalar()
+                    or 0
+                )
+                assert seg["size"] == db_count, (
+                    f"Segment {seg['cluster_id']} API size {seg['size']} != DB count {db_count}"
+                )
+        finally:
+            session.close()
 
 
 # ─── 14. Existing System Continuity ──────────────────────────────────────────

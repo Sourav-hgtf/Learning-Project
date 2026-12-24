@@ -35,14 +35,14 @@ from backend.app.db.base import Base
 from backend.app.db.repositories.user_repo import UserRepository
 from backend.app.db.session import SessionLocal, engine
 from backend.app.main import app
-from backend.scripts.seed_users import SEED_USERS, seed_database_users
+from tests.test_support import TEST_USERS, seed_test_users
 
 client = TestClient(app)
 
 
 def _seed_creds(role: str) -> tuple[str, str, str]:
     """Return (id, email, password) for a canonical seeded user role."""
-    for entry in SEED_USERS:
+    for entry in TEST_USERS:
         if entry["role"] == role:
             return entry["id"], entry["email"], entry["password"]
     raise AssertionError(f"Seed user for role '{role}' not found")
@@ -57,12 +57,12 @@ def _login(email: str, password: str) -> dict:
 @pytest.fixture(autouse=True)
 def ensure_schema_and_users():
     Base.metadata.create_all(bind=engine)
-    seed_database_users()
+    seed_test_users()
     # Clear any lockout state left over by brute-force tests in other modules
     db = SessionLocal()
     try:
         repo = UserRepository(db)
-        for entry in SEED_USERS:
+        for entry in TEST_USERS:
             user = repo.get_by_id(entry["id"])
             if user:
                 user.failed_login_attempts = 0

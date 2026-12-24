@@ -38,7 +38,7 @@ def isolated_db(tmp_path):
         db.add(
             User(
                 id="usr-admin-001",
-                email="samalsouravranjan@gmail.com",
+                email="test-admin@example.com",
                 username="admin",
                 full_name="Admin User",
                 password_hash="not-used-in-token-test",
@@ -150,7 +150,7 @@ def isolated_db(tmp_path):
 
 @pytest.fixture
 def auth_headers():
-    token = create_access_token(subject={"sub": "usr-admin-001", "email": "samalsouravranjan@gmail.com", "role": "Admin"})
+    token = create_access_token(subject={"sub": "usr-admin-001", "email": "test-admin@example.com", "role": "Admin"})
     return {"Authorization": f"Bearer {token}"}
 
 

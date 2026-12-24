@@ -26,7 +26,7 @@ from backend.app.core.security import create_access_token
 from backend.app.db.base import Base
 from backend.app.db.session import engine
 from backend.app.main import app
-from backend.scripts.seed_users import seed_database_users
+from tests.test_support import TEST_USER_BY_ROLE, seed_test_users
 from ml_engine.monitoring.performance_evaluator import PerformanceEvaluator
 from ml_engine.registry.model_registry import ModelRegistry
 
@@ -36,14 +36,14 @@ client = TestClient(app)
 @pytest.fixture(autouse=True)
 def ensure_db():
     Base.metadata.create_all(bind=engine)
-    seed_database_users()
+    seed_test_users()
     yield
 
 
 @pytest.fixture
 def admin_headers():
     token = create_access_token(
-        subject={"sub": "usr-admin-001", "email": "samalsouravranjan@gmail.com", "role": "Admin"}
+        subject={"sub": TEST_USER_BY_ROLE["Admin"]["id"], "email": TEST_USER_BY_ROLE["Admin"]["email"], "role": "Admin"}
     )
     return {"Authorization": f"Bearer {token}"}
 

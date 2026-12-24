@@ -32,17 +32,29 @@ from backend.app.core.rate_limiter import (
     _default_store,
 )
 from backend.app.core.security import create_access_token
-from backend.app.db.base import Base
-from backend.app.db.session import engine
-from backend.scripts.seed_users import seed_database_users
+from backend.app.db.session import get_db
+from tests.test_support import TEST_USER_BY_ROLE, create_isolated_sqlite_db
 
 client = TestClient(app, raise_server_exceptions=False)
 
 
-@pytest.fixture(scope="module", autouse=True)
-def setup_db():
-    Base.metadata.create_all(bind=engine)
-    seed_database_users()
+@pytest.fixture(autouse=True)
+def setup_db(tmp_path):
+    test_engine, TestingSessionLocal = create_isolated_sqlite_db(tmp_path / "api_sec.db")
+
+    def _override_get_db():
+        s = TestingSessionLocal()
+        try:
+            yield s
+        finally:
+            s.close()
+
+    app.dependency_overrides[get_db] = _override_get_db
+    try:
+        yield
+    finally:
+        app.dependency_overrides.pop(get_db, None)
+        test_engine.dispose()
 
 
 @pytest.fixture(autouse=True)
@@ -54,15 +66,8 @@ def reset_rate_limiters():
 
 
 def get_token(role: str = "Admin") -> str:
-    role_email_map = {
-        "Admin": ("admin@telecom.com", "AdminPassword123!"),
-        "RetentionManager": ("manager@telecom.com", "ManagerPassword123!"),
-        "Analyst": ("analyst@telecom.com", "AnalystPassword123!"),
-        "ModelManager": ("modelmanager@telecom.com", "ModelPassword123!"),
-        "Operations": ("operations@telecom.com", "OpsPassword123!"),
-        "Viewer": ("viewer@telecom.com", "ViewerPassword123!"),
-    }
-    email, password = role_email_map.get(role, ("admin@telecom.com", "AdminPassword123!"))
+    u = TEST_USER_BY_ROLE.get(role, TEST_USER_BY_ROLE["Admin"])
+    email, password = u["email"], u["password"]
     res = client.post("/api/v1/auth/login", json={"email": email, "password": password})
     assert res.status_code == 200, res.text
     return res.json()["access_token"]
@@ -179,7 +184,7 @@ def test_6_user_enumeration_prevention():
     # Existing user with wrong password
     res2 = client.post(
         "/api/v1/auth/login",
-        json={"email": "admin@telecom.com", "password": "WrongPassword999!"},
+        json={"email": TEST_USER_BY_ROLE["Admin"]["email"], "password": "WrongPassword999!"},
     )
     assert res2.status_code == 401
     assert "Invalid email/username or password" in res2.json()["detail"]
@@ -187,17 +192,17 @@ def test_6_user_enumeration_prevention():
 
 def test_7_account_lockout_after_max_failed_attempts():
     """Account is temporarily locked after reaching MAX_FAILED_LOGIN_ATTEMPTS."""
-    # Seed or reset admin attempts
+    viewer = TEST_USER_BY_ROLE["Viewer"]
     for _ in range(settings.MAX_FAILED_LOGIN_ATTEMPTS):
         client.post(
             "/api/v1/auth/login",
-            json={"email": "viewer@telecom.com", "password": "WrongPassword!"},
+            json={"email": viewer["email"], "password": "WrongPassword!"},
         )
 
     # Next attempt should be rejected with 403 Account Locked
     locked_res = client.post(
         "/api/v1/auth/login",
-        json={"email": "viewer@telecom.com", "password": "ViewerPassword123!"},
+        json={"email": viewer["email"], "password": viewer["password"]},
     )
     assert locked_res.status_code in (403, 401)
 

@@ -6,57 +6,71 @@ from backend.app.main import app
 from backend.app.core.config import settings
 from backend.app.core.crypto import get_password_hash, verify_password
 from backend.app.core.security import create_access_token
-from backend.app.db.session import SessionLocal, engine
-from backend.app.db.base import Base
+from backend.app.db.session import SessionLocal, get_db
 from backend.app.db.repositories.user_repo import UserRepository
-from backend.scripts.seed_users import seed_database_users
+from tests.test_support import TEST_USER_BY_ROLE, create_isolated_sqlite_db
 
 client = TestClient(app)
 
 
 @pytest.fixture(autouse=True)
-def setup_test_database():
-    """Ensure database schema and seed users are initialized before running tests."""
-    Base.metadata.create_all(bind=engine)
-    seed_database_users()
-    yield
+def setup_test_database(tmp_path, monkeypatch):
+    """Ensure isolated database schema and synthetic test users are initialized per test."""
+    test_engine, TestingSessionLocal = create_isolated_sqlite_db(tmp_path / "auth_rbac.db")
+
+    def _override_get_db():
+        s = TestingSessionLocal()
+        try:
+            yield s
+        finally:
+            s.close()
+
+    app.dependency_overrides[get_db] = _override_get_db
+    monkeypatch.setitem(globals(), "SessionLocal", TestingSessionLocal)
+    try:
+        yield
+    finally:
+        app.dependency_overrides.pop(get_db, None)
+        test_engine.dispose()
 
 
 # ── AUTHENTICATION TESTS ──────────────────────────────────────────────────────
 
 def test_valid_login_admin():
     """Test login with valid Admin credentials."""
+    admin = TEST_USER_BY_ROLE["Admin"]
     response = client.post(
         "/api/v1/auth/login",
-        json={"email": "admin@telecom.com", "password": "AdminPassword123!"},
+        json={"email": admin["email"], "password": admin["password"]},
     )
     assert response.status_code == 200
     data = response.json()
     assert "access_token" in data
     assert "refresh_token" in data
     assert data["role"] == "Admin"
-    assert data["email"] == "admin@telecom.com"
+    assert data["email"] == admin["email"]
     assert "customer:read" in data["permissions"]
     assert "users:manage" in data["permissions"]
 
 
 def test_valid_login_by_username():
     """Test login using username instead of email."""
+    mgr = TEST_USER_BY_ROLE["RetentionManager"]
     response = client.post(
         "/api/v1/auth/login",
-        json={"email": "retention_manager", "password": "ManagerPassword123!"},
+        json={"email": mgr["username"], "password": mgr["password"]},
     )
     assert response.status_code == 200
     data = response.json()
     assert data["role"] == "RetentionManager"
-    assert data["email"] == "manager@telecom.com"
+    assert data["email"] == mgr["email"]
 
 
 def test_invalid_password_returns_401():
     """Test login with wrong password returns generic 401 error."""
     response = client.post(
         "/api/v1/auth/login",
-        json={"email": "admin@telecom.com", "password": "WrongPassword999!"},
+        json={"email": TEST_USER_BY_ROLE["Admin"]["email"], "password": "WrongPassword999!"},
     )
     assert response.status_code == 401
     assert "Invalid email/username or password" in response.json()["detail"]
@@ -76,14 +90,14 @@ def test_deactivated_account_blocked():
     """Test that deactivated users cannot log in (403 Forbidden)."""
     db = SessionLocal()
     repo = UserRepository(db)
-    user = repo.get_by_email("viewer@telecom.com")
+    user = repo.get_by_email("test-viewer@example.com")
     assert user is not None
     repo.update_status(user, is_active=False)
     db.close()
 
     response = client.post(
         "/api/v1/auth/login",
-        json={"email": "viewer@telecom.com", "password": "ViewerPassword123!"},
+        json={"email": "test-viewer@example.com", "password": "TestViewerPass123!"},
     )
     assert response.status_code == 403
     assert "deactivated" in response.json()["detail"].lower()
@@ -91,7 +105,7 @@ def test_deactivated_account_blocked():
     # Re-enable for subsequent tests
     db = SessionLocal()
     repo = UserRepository(db)
-    user = repo.get_by_email("viewer@telecom.com")
+    user = repo.get_by_email("test-viewer@example.com")
     repo.update_status(user, is_active=True)
     db.close()
 
@@ -100,7 +114,7 @@ def test_brute_force_lockout_protection():
     """Test account is locked after consecutive failed password attempts."""
     db = SessionLocal()
     repo = UserRepository(db)
-    user = repo.get_by_email("operations@telecom.com")
+    user = repo.get_by_email("test-operations@example.com")
     user.failed_login_attempts = 0
     user.locked_until = None
     db.commit()
@@ -110,13 +124,13 @@ def test_brute_force_lockout_protection():
     for _ in range(5):
         client.post(
             "/api/v1/auth/login",
-            json={"email": "operations@telecom.com", "password": "WrongPassword!"},
+            json={"email": "test-operations@example.com", "password": "WrongPassword!"},
         )
 
     # Next attempt should be blocked with 403 Account Locked
     response = client.post(
         "/api/v1/auth/login",
-        json={"email": "operations@telecom.com", "password": "OpsPassword123!"},
+        json={"email": "test-operations@example.com", "password": "TestOpsPass123!"},
     )
     assert response.status_code == 403
     assert "locked" in response.json()["detail"].lower()
@@ -124,7 +138,7 @@ def test_brute_force_lockout_protection():
     # Reset for subsequent tests
     db = SessionLocal()
     repo = UserRepository(db)
-    user = repo.get_by_email("operations@telecom.com")
+    user = repo.get_by_email("test-operations@example.com")
     user.failed_login_attempts = 0
     user.locked_until = None
     db.commit()
@@ -135,7 +149,7 @@ def test_token_refresh_lifecycle():
     """Test exchanging a valid refresh token for a new access token."""
     login_res = client.post(
         "/api/v1/auth/login",
-        json={"email": "analyst@telecom.com", "password": "AnalystPassword123!"},
+        json={"email": "test-analyst@example.com", "password": "TestAnalystPass123!"},
     )
     assert login_res.status_code == 200
     refresh_token = login_res.json()["refresh_token"]
@@ -154,7 +168,7 @@ def test_get_current_user_profile():
     """Test GET /auth/me returns authenticated identity and permissions."""
     login_res = client.post(
         "/api/v1/auth/login",
-        json={"email": "admin@telecom.com", "password": "AdminPassword123!"},
+        json={"email": "test-admin@example.com", "password": "TestAdminPass123!"},
     )
     token = login_res.json()["access_token"]
 
@@ -164,7 +178,7 @@ def test_get_current_user_profile():
     )
     assert me_res.status_code == 200
     me_data = me_res.json()
-    assert me_data["email"] == "admin@telecom.com"
+    assert me_data["email"] == "test-admin@example.com"
     assert me_data["role"] == "Admin"
     assert "permissions" in me_data
 
@@ -189,7 +203,7 @@ def test_admin_access_to_admin_endpoints():
     """Test Admin can access user management and audit logs."""
     admin_login = client.post(
         "/api/v1/auth/login",
-        json={"email": "admin@telecom.com", "password": "AdminPassword123!"},
+        json={"email": "test-admin@example.com", "password": "TestAdminPass123!"},
     ).json()
     token = admin_login["access_token"]
 
@@ -208,7 +222,7 @@ def test_non_admin_blocked_from_admin_endpoints():
     """Test Analyst and Viewer receive 403 Forbidden on Admin endpoints."""
     analyst_login = client.post(
         "/api/v1/auth/login",
-        json={"email": "analyst@telecom.com", "password": "AnalystPassword123!"},
+        json={"email": "test-analyst@example.com", "password": "TestAnalystPass123!"},
     ).json()
     analyst_token = analyst_login["access_token"]
 
@@ -224,7 +238,7 @@ def test_pii_reveal_role_gating():
     # 1. Analyst attempting PII reveal receives 403
     analyst_login = client.post(
         "/api/v1/auth/login",
-        json={"email": "analyst@telecom.com", "password": "AnalystPassword123!"},
+        json={"email": "test-analyst@example.com", "password": "TestAnalystPass123!"},
     ).json()
     analyst_token = analyst_login["access_token"]
 
@@ -237,7 +251,7 @@ def test_pii_reveal_role_gating():
     # 2. RetentionManager attempting PII reveal succeeds (or 404 if mock cust missing, but not 403)
     mgr_login = client.post(
         "/api/v1/auth/login",
-        json={"email": "manager@telecom.com", "password": "ManagerPassword123!"},
+        json={"email": "test-manager@example.com", "password": "TestManagerPass123!"},
     ).json()
     mgr_token = mgr_login["access_token"]
 
@@ -253,13 +267,13 @@ def test_admin_cannot_deactivate_or_demote_last_admin():
     """Test guard preventing deactivating or demoting the last active administrator."""
     admin_login = client.post(
         "/api/v1/auth/login",
-        json={"email": "admin@telecom.com", "password": "AdminPassword123!"},
+        json={"email": "test-admin@example.com", "password": "TestAdminPass123!"},
     ).json()
     token = admin_login["access_token"]
 
     db = SessionLocal()
     repo = UserRepository(db)
-    admin_user = repo.get_by_email("admin@telecom.com")
+    admin_user = repo.get_by_email("test-admin@example.com")
     admin_id = admin_user.id
     db.close()
 

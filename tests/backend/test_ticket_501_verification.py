@@ -1,13 +1,34 @@
 """Verification test suite for TICKET-501 (FastAPI Scaffold, Schemas & OpenAPI docs)."""
 
+import json
+from pathlib import Path
+import shutil
 from fastapi.testclient import TestClient
 from backend.app.main import app
+from ml_engine.registry.model_registry import ModelRegistry
 
 client = TestClient(app)
 
 
-def test_health_check_endpoint():
+def test_health_check_endpoint(tmp_path, monkeypatch):
     """Verify GET /health returns status ok and API version."""
+    src_dir = Path("data/models")
+    reg_dir = tmp_path / "models"
+    reg_dir.mkdir(parents=True, exist_ok=True)
+    src_meta = json.loads((src_dir / "registry_metadata.json").read_text(encoding="utf-8"))
+    entry = dict(src_meta["models"]["v1797987825"])
+    for key in ("artifact_path", "preprocessor_path"):
+        fname = Path(entry[key]).name
+        shutil.copy2(src_dir / fname, reg_dir / fname)
+        entry[key] = str(reg_dir / fname)
+    entry["status"] = "PROMOTED"
+    entry["lifecycle_stage"] = "PRODUCTION"
+    (reg_dir / "registry_metadata.json").write_text(
+        json.dumps({"models": {"v1797987825": entry}, "promoted_version": "v1797987825"}, indent=2),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("backend.app.api.v1.health.ModelRegistry", lambda: ModelRegistry(registry_dir=reg_dir))
+
     response = client.get("/health")
     assert response.status_code == 200
     data = response.json()

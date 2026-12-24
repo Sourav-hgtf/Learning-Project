@@ -28,7 +28,7 @@ from backend.app.db.base import Base
 from backend.app.db.session import engine
 from backend.app.main import app
 from backend.app.services import scoring_service
-from backend.scripts.seed_users import seed_database_users
+from tests.test_support import TEST_USER_BY_ROLE, seed_test_users
 from ml_engine.pipelines import training as training_module
 from ml_engine.pipelines.inference import (
     FeatureSchemaError,
@@ -44,14 +44,14 @@ client = TestClient(app)
 @pytest.fixture(autouse=True)
 def ensure_db():
     Base.metadata.create_all(bind=engine)
-    seed_database_users()
+    seed_test_users()
     yield
 
 
 @pytest.fixture
 def admin_headers():
     token = create_access_token(
-        subject={"sub": "usr-admin-001", "email": "samalsouravranjan@gmail.com", "role": "Admin"}
+        subject={"sub": TEST_USER_BY_ROLE["Admin"]["id"], "email": TEST_USER_BY_ROLE["Admin"]["email"], "role": "Admin"}
     )
     return {"Authorization": f"Bearer {token}"}
 
